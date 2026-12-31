@@ -443,6 +443,10 @@ readCarriers(p):
             append rest to p.open
         if k = "GlossOpaque":
             append rest to p.opaque
+        if k = "GlossCore":
+            append Note(name: rest,
+                    text: textOf(p, name))
+                    to p.cores
         if k = "GlossDeclared":
             d <- textOf(p, name)
             p.functions[rest] <- d

@@ -40,9 +40,7 @@ fit(x, t, at, place):
                 t, x.type.tparams[0].name)
             return none
     if wholeFraction(x)
-            and kindIn(t, numbers())
-            and any(b.kind in integers()
-                for b in basicsOf(t)):
+            and mayBeWhole(t):
         holds(x, t, at, place)
         return none
     u <- under(t)

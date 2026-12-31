@@ -32,7 +32,7 @@ There are sixteen kinds. `List`, `Map` and `Array` have kinds of their own, beca
 | `Enum` | `variants: List<*Variant>`, `decl: ?*Enum` | the variants of an enum, in order. `decl` is there in what an instance of a generic enum is made of, and leads to the enum [as it was declared](../relations/identical.md#the-rule) |
 | `Union` | `members: List<Type>`, `hasNil: bool` | `int` or `string` or `nil`. `nil` is no member. [[Unions become structs => 3.2]] later |
 | `Interface` | `methods: List<*Func>`, `embeddeds: List<Type>`, `terms: List<Term>`, `comparable: bool` | an interface: its own methods, the interfaces written in it, the types that it lists as a [[constraint]], and whether it asks for `==` |
-| `Named` | `obj: *TypeName`, `under: ?Type`, `methods: List<*Func>`, `tparams: List<*TypeParam>`, `targs: List<Type>`, `origin: ?*Named` | [a type with a name](named.md) |
+| `Named` | `obj: *TypeName`, `under: ?Type`, `methods: List<*Func>`, `tparams: List<*TypeParam>`, `targs: List<Type>`, `origin: ?*Named`, `core: string` | [a type with a name](named.md) |
 | `TypeParam` | `obj: *TypeName`, `index: int`, `constraint: Type`, `constOf: ?Type`, `needsZero: bool` | [the `T` of a generic declaration](named.md#type-parameters) |
 | `ConstArg` | `value: i64`, `typ: Type` | [the 3 of `Vec<3>`](named.md#type-parameters). It stands where a type can stand, and no value has it |
 | `Alias` | `obj: *TypeName`, `rhs: Type`, `tparams: List<*TypeParam>` | [a second name](named.md#aliases) |

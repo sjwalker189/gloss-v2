@@ -48,6 +48,7 @@ In comes the text of a file. Out come the text for the parser, and four things t
 | `exports` | the names of the functions after `export`: a list in the order of the file, in which such a name is twice | the checker, and [[the linker => 8.30]], which makes a C function for each |
 | `errors` | what is wrong with the blocks themselves, each with an offset in the new text | the checker, which reports it |
 | `inserted` | what was put into the lines: for each piece its offset in the new text and its length, in the order of the text | whoever reports a place, see [below](#back-to-the-column) |
+| `end` | the length of the file as it is after the first step: the declarations behind it are new | the checker, since they may use [names that programs may not](../resolve/names.md) |
 
 Two rules keep the places in the file what they were:
 

@@ -12,9 +12,9 @@ The site's check holds this file to the tree and to the site. Every source a cha
 | --- | --: | --: | --: | --: | --: |
 | Language definition and plan (L) | 3 | 4 | 3 | 0 | 8,600 |
 | 1 Reading source | 11 | 11 | 10 | 1 | 28,800 |
-| 2 Understanding it | 18 | 23 | 18 | 0 | 61,700 |
-| 3 Lowering | 42 | 47 | 34 | 8 | 128,700 |
-| 4 SSA | 27 | 32 | 20 | 7 | 99,200 |
+| 2 Understanding it | 18 | 24 | 18 | 0 | 61,700 |
+| 3 Lowering | 42 | 52 | 34 | 8 | 128,700 |
+| 4 SSA | 27 | 47 | 20 | 7 | 99,200 |
 | 5 Machine code | 16 | 18 | 10 | 6 | 53,200 |
 | The assembler's language (A) | 3 | 3 | 3 | 0 | 7,600 |
 | 6 The executable | 20 | 22 | 13 | 7 | 57,200 |
@@ -26,7 +26,7 @@ The site's check holds this file to the tree and to the site. Every source a cha
 | Bootstrapping (Z) | 3 | 6 | 2 | 1 | 18,800 |
 | Testing and debugging each stage (T) | 6 | 6 | 6 | 0 | 13,200 |
 | Tools on the same trees (X) | 4 | 5 | 0 | 4 | 11,000 |
-| **All** | **211** | **242** | **167** | **44** | **687,900** |
+| **All** | **211** | **263** | **167** | **44** | **687,900** |
 
 ## What most threatens the aim
 
@@ -1540,7 +1540,7 @@ A chapter teaches the shape of a table and how to read it. R.1, R.19 and R.32 ar
 | R.3 | The grammar | `grammar-rules` 184, `grammar-sets` 26, `look-ahead` 21 | `cst/parser.gl; editor/tree-sitter-gloss/grammar.js to compare` | EBNF, plus numbered look-ahead rules | by hand; checked by generated sentences |
 | R.4 | Predeclared names, builtins, conversions | `predeclared` 60, `builtins` 32, `conversions` 19 | `types/universe.gl, check/call.gl` | name, arguments, result; from-to matrix | names by script, rules by hand |
 | R.5 | Every diagnostic | `diagnostics` 645, `diagnostic-parts` 76 | `check/*.gl, cst/parser.gl` | message text with holes, position, the rule it holds, a test that shows it | script; rule by hand |
-| R.6 | Attributes, #forms and path rules | `attributes` 18, `forms` 8, `path-rules` 157 | `check/check.gl, unified/directives.gl, types/predicates.gl` | name, where, arguments, bits; path pattern by rule | script |
+| R.6 | Attributes, #forms and path rules | `attributes` 18, `forms` 8, `path-rules` 177 | `check/check.gl, unified/directives.gl, types/predicates.gl` | name, where, arguments, bits; path pattern by rule | script |
 | R.7 | Export data and unit codes | `unit-codes` 83, `unit-parts` 64 | `internal/pkgbits/*.gl, unified/codes.gl, noder/codes.gl` | the byte grammar: code, then its fields in order | numbers by script, fields by hand; checked by a decoder made from the page |
 | R.8 | Names that carry declarations | `carriers` 18 | `unified/unit.gl, importer/importer.gl` | prefix, what follows, value, reader | script |
 | R.9 | Tree operations | `tree-operations` 151, `tree-fields` 202 | `backend/ir/node.gl, node_gen.gl` | operation, struct, fields, meaning | script |

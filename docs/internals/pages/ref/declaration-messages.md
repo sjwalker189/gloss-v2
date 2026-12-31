@@ -35,7 +35,10 @@ The steps of [chapter 2.7](../resolve/order.md) and [chapter 2.8](../resolve/cir
 | `listedTwice` | `NAME imported twice: leave it out here, and write PACKAGE.NAME` | `import std.math.{max}; import std.slices.{max};` |
 | `noSuch` | `PATH has no NAME` | `import std.math.{Nope};` |
 | `privateName` | `NAME is not pub in PATH` | `import std.json.{Parser};` |
+| `toolchainName` | `NAME is not for programs: a name that starts with Gloss_ is the toolchain's own` | `import std.prelude.{Gloss_str};` |
 | `spelled` | `write PACKAGE.NAME, not PACKAGE.WRITTEN` | `import std.math.{pi};` |
+| `hidesOwn` | `NAME is the name of a declaration of this package, which the import hides: write import PATH as another name` | `import std.math; fn math() {}` |
+| `hidesOwnName` | `NAME is the name of a declaration of this package, which the import hides: leave it out here, and write PACKAGE.NAME` | `import std.math.{max}; fn max() {}` |
 | `ofTwo` | `NAME is exported by both FIRST and SECOND: import it by name, as in import a.b.{NAME}` | `import std.json.*; import std.toml.*; fn f(x: Value) {}` |
 
 The reason after `noPackage` is the importer's, such as `can't find export data for "gloss/std/nope"`. For a path without `std` it is: `NAME is not the project's own name, the owner of one of its dependencies, or a directory of the project (a standard package is std.NAME)`. A user of `gloss build` sees neither, because [the build has refused the import](../resolve/paths.md#what-is-refused) before.
@@ -48,6 +51,7 @@ The reason after `noPackage` is the importer's, such as `can't find export data 
 | `declaredTwice` | `NAME redeclared in this package (other declaration at PLACE)` | `struct A {} fn A() {}` |
 | `initVariable` | `init is what the functions are named that run when the program starts, and no variable: give this another name` | `var init = 1;` |
 | `twoCases` | `NAME and OTHER differ only in the case of the first letter, and SMALL is pub: name one of them otherwise (other declaration at PLACE)` | `pub fn div() {} fn Div() {}` |
+| `oneSymbol` | `OTHER and NAME would be linked under one name, TYPE_: beside the type TYPE, pub fn NAME has that one (declared at PLACE): name one of them otherwise` | `struct Size {} pub fn size() {} pub fn size_() {}` |
 | `capitalize` | `name the pub WHAT BETTER: constants and package variables start with a capital letter` | `pub const max = 1;` |
 | `reserved` | `WORD is a reserved word, and names a function only after a dot, in another package: make the function pub, or give it another name` | `fn if() {}` |
 | `notOfPackage` | `NAME is not a function of this package` | `fn f() {} fn g = { f, h };` |
@@ -64,6 +68,7 @@ The reason after `noPackage` is the importer's, such as `can't find export data 
 | `needsUnsafe` | `rawptr needs import std.unsafe in its file` | `fn f(a: rawptr) {}` |
 | `withheldName` | `Gloss has no WHAT` | `fn f(a: uintptr) {}` |
 | `notGeneric` | `NAME is not a generic type: it takes no type arguments` | `fn f(a: int<string>) {}` |
+| `constraintUsed` | `TEXT is a constraint, and no value's type: it says what a type parameter may stand for, <T TEXT>` | `fn f(a: ~int) {}` |
 | `needsArguments` | `NAME needs type arguments: FORM` | `struct Box<T> { x: T } fn f(a: Box) {}` |
 | `wrongCount` | `NAME takes COUNT type arguments, not GIVEN` | `struct Box<A, B> {} fn f(a: Box<int>) {}` |
 | `wrongCount`, for one | `NAME takes 1 type argument, not GIVEN` | `struct Box<T> { x: T } fn f(a: Box<int, int>) {}` |

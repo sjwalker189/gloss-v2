@@ -57,7 +57,7 @@ The records are the subject of [[2.1]]. These are the kinds, with the fields tha
 - `hasNil` says that `nil` is written among the members of a union. It is no member itself.
 - `terms` are the types that a [[constraint]] lists, each with `typ` and `tilde`, which is true for `~int`. `embeddeds` are the interfaces inside the interface, and `comparable` says that the word stands in it.
 - A declared type has the kind `Named`. `under` is its [[underlying type]], a type of any other kind. For a generic type `tparams` are its parameters. `Pair<int, Shape>` has a record of its own, with `targs`, the arguments, and `origin`, the record of `Pair`. Its name and package are those of `Pair`. Its `under` is `none` until somebody asks for it.
-- A field of a struct, a parameter and a result are records too, with `name` and `typ`. A field also has `pub` and `embedded`.
+- A field of a struct, a parameter and a result are records too, with `name` and `typ`. A field also has `pub`, `embedded`, its `pkg` and its `tag`.
 - `decl` is `none` in an enum as it is declared. What an instance of a generic enum is made of is another record, and its `decl` is the one of the declaration.
 - A variant of an enum has a `name`, and `fields` like those of a struct. If they have no names, as in `Leaf(A)`, the names are empty.
 - `dir` of a channel is `Both`, `SendOnly` or `RecvOnly`. A package has its `path`, which is the [compiler's own](../ref/path-rules.md).
@@ -221,15 +221,24 @@ sameFields(fs, gs):
         return false
     for i from 0 to len(fs) - 1:
         if fs[i].name /= gs[i].name
-                or fs[i].pub /= gs[i].pub:
+                or fs[i].pub /= gs[i].pub
+                or fs[i].tag /= gs[i].tag:
+            return false
+        if not fs[i].pub
+                and pathOf(fs[i].pkg)
+                /= pathOf(gs[i].pkg):
             return false
         if not identical(fs[i].typ,
                 gs[i].typ):
             return false
     return true
+
+pathOf(p):
+    if p = none: return ""
+    return p.path
 ```
 
-The names have to be equal letter by letter, and a `pub` field is another than one that is not. For whoever [looks up a name](lookup.md#other-spellings) there is besides a normal form. The packages that were translated from Go write a name with a capital letter where Gloss does not, and `urlPath`, `URLPath` and `urlPath_` are three spellings of one name there:
+The names have to be equal letter by letter, and a `pub` field is another than one that is not. A field that is not `pub` belongs to the package that wrote it. Another package cannot name it, so its `struct { x: int }` is another type. The [tag](../decls/members.md) counts too, for a program can read it. A value of the one still [converts](../callsch/converting.md#which-types-convert) to the other if only the tags differ. For whoever [looks up a name](lookup.md#other-spellings) there is besides a normal form. The packages that were translated from Go write a name with a capital letter where Gloss does not, and `urlPath`, `URLPath` and `urlPath_` are three spellings of one name there:
 
 ```pseudo | The normal form of a name. upper and lower case are those of ASCII.
 norm(name):

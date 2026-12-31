@@ -44,8 +44,7 @@ tuple(e, hint):
         if w /= none and (assignable(
                 x.type, w) = ok
                 or wholeFraction(x)
-                and kindIn(w,
-                    integers())):
+                and mayBeWhole(w)):
             if not untyped(x.type):
                 changed(es[i], x, w)
             holds(x, w, es[i],
@@ -377,6 +376,13 @@ structOf(e, t, u):
                 if i < len(u.fields):
                     f <- u.fields[i]
             given(n, f, t)
+    if not named and 0 < len(names)
+            and len(names)
+            < len(u.fields):
+        error(e, "too few fields", t,
+            len(u.fields), len(names),
+            u.fields[0].name)
+        return value(t)
     if runtimePath(current.path):
         return value(t)
     places <- []
@@ -482,7 +488,8 @@ lacking(t, p):
                 "no zero in a union", t)
         return say("no zero", t)
     what <- "a pointer"
-    if isResult(p): what <- "a Result"
+    if preludeKind(p) = "Result":
+        what <- "a Result"
     else if under(p) is Chan:
         what <- "a channel"
     else if under(p) is Union:

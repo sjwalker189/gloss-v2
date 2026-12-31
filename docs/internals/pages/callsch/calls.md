@@ -76,12 +76,10 @@ calling(c, x, hint):
     if x.mode = PkgMode:
         lookAll(c.args)
         n <- x.object.name
-        if exported(current, n) /= none:
-            return error(c.at,
-                "package called, hiding",
-                n)
-        return error(c.at,
-            "package called", n)
+        if exported(current, n) = none:
+            error(c.at,
+                "package called", n)
+        return invalid()
     if x.mode = Invalid
             or noOperand(x, c.callee):
         lookAll(c.args)
@@ -162,7 +160,7 @@ The last row shows why `lookAll` is there. Even if the callee is wrong, the argu
 
 **An [[opaque type]] that is a function** cannot be called outside of its package. `Iterator` is one. In this case arrow functions among the arguments are left out, in parentheses or not. Without a type for their parameters they would only add a message.
 
-**A package.** After `import std.fmt` the name `fmt` is the package in this file, even if the program has a function `fmt` in another. `exported(current, n)` looks in the package that is being checked, so that the message can tell its author.
+**A package.** After `import std.fmt` the name `fmt` is the package in this file. If the program declares a function `fmt` as well, [the import is the error](../resolve/names.md#every-other-name-of-an-import-has-to-be-its-own), and the call adds nothing: `exported(current, n)` looks in the package that is being checked.
 
 **An Option.** `near?.left` gives [the method's type in an `Option`](../operands/parts.md#what-may-be-absent), so a call with `?.` finds an `Option` where a function should be. The call is checked as one of the function in it, with nothing expected, and what comes out is put into an `Option`, unless it is one already or there is no value. `chainedIn` asks for the `?.` itself: a variable that holds an `Option<fn(int) int>` cannot be called, for it may be `None`, and the message says how to take the function out.
 
