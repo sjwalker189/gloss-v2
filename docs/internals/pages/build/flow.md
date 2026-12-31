@@ -1,7 +1,7 @@
 title: Statements and branches
 tab: Statements and blocks
 chapter: 4.8
-place: 3
+place: 4
 need: Required.
 search: How the Gloss compiler builds the blocks of a function. If with and, or and not, the for loop, labels, goto, break and continue, switch, jump tables, and which way is marked as likely.
 
@@ -237,9 +237,9 @@ table(n):
         [v, word(high - low)])
     branch(c, jt, end, 1)
     startBlock(jt)
-    jt.pos <- n.pos
     jt.control <- v
-    ways <- [end for i in upto(low, high)]
+    ways <- [end 
+        for i in upto(0, high - low)]
     for i in upto(0, len(n.cases) - 1):
         ways[n.cases[i] - low]
             <- target(n.targets[i])

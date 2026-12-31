@@ -1,7 +1,7 @@
 title: How a function begins and ends
 tab: Start and end
 chapter: 4.8
-place: 2
+place: 3
 need: Required.
 search: What the Gloss compiler builds before the first statement of a function and after the last one. Parameters from registers and from the frame, captured variables of a closure, results that start as zero, variables that move to the heap, the return, and the positions of empty blocks.
 
@@ -14,7 +14,6 @@ build(f):
     fn <- f
     pushLine(f.pos)
     entry <- newBlock()
-    entry.pos <- f.pos
     start <- atEntry(InitMem, mem)
     open <- mayOpen()
     sp <- atEntry(SP, uintptr)
@@ -177,7 +176,7 @@ A jump whose block holds nothing would have no line, and a debugger would step o
 ```pseudo
 lineBefore(b):
     p <- none
-    for a in waysIn(b):
+    for a in b.preds:
         if lacksLine(a):
             if not p:
                 p <- b.pos

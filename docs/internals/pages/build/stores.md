@@ -92,6 +92,8 @@ assignPart(x, v):
     popLine()
 ```
 
+An array without elements gets the constant 0 as its index, whatever the program says: the panic then names 0. The compiler does so too.
+
 In `p.x = 1` the struct is no place, so it is rebuilt: a new value for p with one field changed and the others taken from the old one. This goes on outwards, for p may be a field itself. After the first cleaning only the parts are left that somebody reads.
 
 ## Copying memory
@@ -280,21 +282,17 @@ same(a, b):
         return false
     if a.op = NAME: return a = b
     if a.op in [DOT, DOTPTR]:
-        return a.offset = b.offset
-            and a.field = b.field
+        return a.field = b.field
             and same(a.x, b.x)
     if a.op = LITERAL:
         return a.int = b.int
-            and a.string = b.string
-            and a.float = b.float
-            and a.bool = b.bool
     if a.op = INDEX:
         return same(a.x, b.x)
             and same(a.index, b.index)
     return a.op = DEREF and same(a.x, b.x)
 ```
 
-In `h.s = h.s[:n]` the pointer stays as it is. Then neither the pointer nor the capacity is stored, and there is no barrier. `same` says yes only if both nodes name one place without doubt. After the lowering only these few forms are left on both sides.
+In `h.s = h.s[:n]` the pointer stays as it is. Then neither the pointer nor the capacity is stored, and there is no barrier. `same` says yes only if both nodes name one place without doubt. After the lowering only these few forms are left on both sides, and a literal among them is an index.
 
 ## What can be left out
 

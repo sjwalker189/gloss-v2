@@ -5,7 +5,7 @@ place: 2
 need: Required.
 search: How the Gloss compiler computes the address of a variable, a field or an element, where it checks for nil and for an index out of range, what a failed check passes to the runtime, and how a slice is cut without a pointer beyond its end.
 
-{{build-ssa at in running/buildmade.gl | `s[i]` with a string and an index of 8 bits: wider, check, address, load. `[1]` at `PanicBounds` says that an index without a sign was too large.}}
+{{build-ssa at in running/buildmade.gl | `s[i]` with a string and an index of 8 bits: wider, check, address, load. The block between them is the panic.}}
 
 What lives in memory is read and written by its address. The builder has a second function beside `expr`: `addr` gives a pointer to what a node names. This page has it, and the two checks that make a pointer safe.
 
@@ -20,6 +20,7 @@ addr(n):
 place(n):
     t <- n.typ
     if n.op = NAME: return placeOf(n)
+    if isValue(n): return noPlace(n)
     if n.op = LINKSYMOFFSET:
         p <- atEntry(Addr, ptr(t), [sb],
             0,
@@ -75,9 +76,22 @@ placeOf(x):
         0, x)
     if x.temp: v.pos <- marked(v.pos, "-")
     return v
+
+noPlace(n):
+    while n.op = DOT: n <- n.x
+    expr(n.x)
+    i <- expr(n.index)
+    l <- number(int, n.x.typ.len)
+    inBounds(i, l, 0, n.bounded)
+    return new(Addr, ptr(n.typ), [sb], 0,
+        "runtime.zerobase")
 ```
 
 A variable of the frame gets a new `LocalAddr` for each use, with the memory of this moment as an argument. That keeps the address behind the `VarDef` that begins its life. Globals and parameters live as long as the function runs, so their addresses stand in the entry.
+
+`noPlace` is for one odd case. An array without elements is [a value](state.md#which-variables-are-values), so its elements have no place, however large they are. Yet a program may say `a[i]`. Such code always panics, and the check that does it is all that counts. The address behind it is never used.
+
+For a part of such an element, as in `a[i].f` with a large `f`, the compiler forgets the check, and the program reads zeros. The steps above are right, and [the check of this site](state.md#the-steps-are-a-program) takes out the `while` to compare.
 
 ## Nil
 
@@ -128,16 +142,16 @@ First the index gets 64 bits, by its own sign. `IsInBounds` is 0 <= i < len as o
 | Number | Failed |
 | --- | --- |
 | 0 | `s[x]` with x beyond the length |
-| 2 | `s[:x]`, x beyond the length of a string or an array |
+| 2 | `s[:x]`, x beyond the length |
 | 4 | `s[:x]`, x beyond the capacity |
 | 6 | `s[x:y]`, x beyond y |
-| 8 | `s[::x]`, x beyond the length of an array |
-| 10 | `s[::x]`, x beyond the capacity |
+| 8 | `s[i:j:x]`, x beyond the length of an array |
+| 10 | `s[i:j:x]`, x beyond the capacity |
 | 12 | `s[:x:y]`, x beyond y |
-| 14 | `s[x:y:]`, x beyond y |
+| 14 | `s[x:y:k]`, x beyond y |
 | 16 | a list too short for the array it is taken as |
 
-The next odd number means the same of an unsigned x: -1 as a `uint64` would print as a very large number, and the runtime must know which it was.
+The next odd number means the same of an unsigned x with 64 bits. The runtime prints the number, and must know whether all bits set are -1 or a very large number. An x with fewer bits is an `int` by then, so it has the even number.
 
 `n.bounded` comes from the lowering, for an index that cannot be wrong. The index is made wider even then.
 
@@ -210,6 +224,7 @@ SLICINGS <- [SLICE, SLICEARR, SLICESTR,
 
 cut(v, i, j, k, n):
     t <- v.typ
+    given <- j
     three <- k /= none
     inLen <- n.inlen and t.kind = SLICE
     if t.kind = SLICE:
@@ -239,6 +254,9 @@ cut(v, i, j, k, n):
                 n.bounded)
         if j /= k:
             j <- inBounds(j, k, 12,
+                n.bounded)
+        if inLen and given:
+            j <- inBounds(j, len, 2,
                 n.bounded)
         i <- inBounds(i, j, 14, n.bounded)
     else:
@@ -275,7 +293,7 @@ cut(v, i, j, k, n):
 
 The last step is the one that is easy to forget. `s[len(s):]` of a full list would point behind the list's memory, at the next object, and would keep that alive for the garbage collector. `Slicemask` is all ones if its argument is above 0, and 0 otherwise, so `And64` makes the distance 0 without a jump.
 
-With `inlen` the end is checked against the length instead of the capacity. The front asks for this if the elements have no zero value: behind the length there is nothing that could be read.
+With `inlen` the end of a list may not be beyond its length. The front asks for this if the elements have no zero value: behind the length there is nothing that could be read. In `s[:j]` this check takes the place of the one against the capacity. In `s[:j:k]` it comes in addition.
 
 ## What it costs
 

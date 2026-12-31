@@ -72,7 +72,7 @@ flush():
     if len(l) = 1:
         l[0].op <- Copy
         return
-    l <- byAlign(l)
+    l <- sorted(l)
     r <- l[0].args[0]
     c <- r.args[0]
     n <- 0
@@ -90,6 +90,14 @@ flush():
     c.typ <- several([rawptr, mem])
     r.typ <- rawptr
 
+sorted(l):
+    r <- []
+    for a in [8, 4, 2, 1]:
+        for p in l:
+            if p.typ.elem.align = a:
+                append p to r
+    return r
+
 roundUp(n, a):
     return (n + a - 1) / a * a
 ```
@@ -100,7 +108,7 @@ A counter that a closure changes needs 8 bytes of its own, and a flag 1. Four fl
 2. Several are sorted by alignment, the largest first, so that there are no gaps. Equal ones keep their order. Each gets its offset.
 3. The call that stands in the block already is changed into one for the sum of the sizes.
 
-The changed call comes before all uses, since it was made for the first of them. That is why the group must end with its block. `byAlign` is the sort in step 2.
+The changed call comes before all uses, since it was made for the first of them. That is why the group must end with its block.
 
 The number of the call, 32, is the size of its three arguments and the result.
 

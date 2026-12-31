@@ -9,18 +9,20 @@ search: How the Gloss compiler builds SSA from the tree of a function. The build
 
 After [[the lowering => 3.33]] the tree of a function has only small steps left: assignments, tests, jumps and calls. The **builder** goes through it once, from top to bottom, and writes [values and blocks](../ssa/values.md) as it goes. It never looks ahead, and it goes back in few places. What comes out is slow code with every check in it. Making it quick is the work of [the passes](../ssa/passes.md).
 
-Two questions come up at every step. Where is a variable now: in a value, or in memory? And which block gets the next value? This page has the state that answers them. The next ones have [the start and the end of a function](start.md) and [the statements](flow.md). Chapter 4.9 has [the expressions](exprs.md).
+Two questions come up at every step. Where is a variable now: in a value, or in memory? And which block gets the next value? This page has the state that answers them. The next ones have [the form of the tree](text.md), [the start and the end of a function](start.md) and [the statements](flow.md). Chapter 4.9 has [the expressions](exprs.md).
 
 ## The steps are a program
 
-The pseudocode of the two chapters is complete. The check of this site reads it from the pages, runs it on the trees of some 480 functions for each of two machines, and compares every value with the compiler's. Each step is taken by one of them at least. So it has a fixed notation:
+The pseudocode of the two chapters is complete. The check of this site reads it from the pages, runs it on the trees of some 490 functions for each of two machines, and compares every value with the compiler's. Each step is taken by one of them at least. In one place the compiler is wrong, and [the page says so](places.md). So the pseudocode has a fixed notation:
 
 - `x <- e` sets a variable, a field or an entry of a table, and `a, b <- b, a` sets two at once. A line that begins further to the right than it should, or with `and`, `or`, `+` or `<-`, continues the line above.
-- `=` compares, and `/=` is unequal. Two nodes, names, types, blocks or values are equal if they are the same one.
+- `=` compares, and `/=` is unequal. Two nodes, names, types, blocks or values are equal if they are the same one; numbers, texts and lists if their content is. `x in l` asks with this `=`, of a list or of the keys of a table.
 - `none` is nothing. An argument that is not given is `none`, and so is a field that nobody has set. In a condition `none`, `false` and an empty list count as no, and everything else as yes, the number 0 too.
+- `not` is stronger than `and`, `and` stronger than `or`, and all three are weaker than a comparison or `in`. So `not x in l` is true if x is not in l.
 - `x ?? y` is x, or y if x is `none`.
+- Numbers are integers of 64 bits with a sign, and what goes beyond that wraps around. `/` drops the remainder.
 - `Kind(field: value)` makes a new record. `[a, b]` is a list, `[f(x) for x in l]` a list made from another, `l[1:]` a part of one, and `{A: b}` a table.
-- Words in capitals are the operations and kinds of the tree. Words such as `Load` and `Plain` are the operations of values and the kinds of blocks.
+- Words in capitals are the operations and kinds of the tree. Words such as `Load` and `Plain` are the operations of values and the kinds of blocks. A word is not a record: a field of it is `none`.
 
 These functions belong to the notation:
 
@@ -33,8 +35,7 @@ These functions belong to the notation:
 | `empty()` | a table with nothing in it |
 | `ptr(t)` | the type pointer to t |
 | `several(l)` | the type of a value that has several results, of the types l |
-| `known(p)`, `lineOf(p)`, `marked(p, m)` | whether a position has a line; the position without its mark; the position with the mark m, unless it has no line |
-| `waysIn(b)` | the blocks that lead to b, in order |
+| `known(p)`, `lineOf(p)`, `marked(p, m)` | whether a position has a line, which `none` has not; the position without its mark; the position with the mark m, unless it has no line |
 | `byteAt(s, i)` | byte i of the text that the literal s stands for |
 
 ## The state
@@ -59,7 +60,7 @@ These functions belong to the notation:
 | `rooms` | [room in the frame](append.md#room-in-the-frame) for lists | empty |
 | `open`, `saved`, `bitsAt`, `deferReturn` | what [`defer`](defers.md) needs | |
 
-A few names are given. `machine` is `arm64` or `amd64`. `frame` is 8 on arm64, where the return address lies below the arguments of a call, and 0 on amd64. `small` is 64 on arm64 and 16 on amd64. `caches` is yes. `nowhere` is the position that nothing has. `sp` and `sb` are the values of `SP` and `SB`, and `start` is the memory as the caller left it; `build` sets the three. `int`, `uint8`, `uintptr` and so on are types; `bytePtr` is `*uint8`, `rawptr` a pointer without a type, `mem` the type of memory and `void` that of nothing. `deferRecord` is the type of the runtime's record of a `defer`, `runtime._defer`.
+A few names are given. `machine` is `arm64` or `amd64`. `frame` is 8 on arm64, where the return address lies below the arguments of a call, and 0 on amd64. `small` is 64 on arm64 and 16 on amd64. `caches` is yes. `nowhere` is the position that nothing has. `sp` and `sb` are the values of `SP` and `SB`, and `start` is the memory as the caller left it; `build` sets the three. `int`, `uint8`, `uintptr` and so on are types; `bytePtr` is `*uint8`, `rawptr` a pointer without a type, `mem` the type of memory and `void` that of nothing. `deferRecord` is the type of the runtime's record of a `defer`, `runtime._defer`, with 48 bytes aligned to 8. Its closure lies at byte 24.
 
 `MEM`, `PTR`, `LEN`, `CAP`, `OK`, `TYP`, `HASH` and `BITS` are variables that only the builder knows. They go into `vars` like any other. So does a node: the result of `a && b` is kept under the node itself. `mark` makes one more such variable whenever it is called.
 
@@ -67,6 +68,30 @@ A few names are given. `machine` is `arm64` or `amd64`. `frame` is 8 on arm64, w
 mark():
     return Mark()
 ```
+
+## Where the steps are
+
+The steps of a page use some of other pages. `build`, where all begins, is on [Start and end](start.md).
+
+{{check build-procs}}
+| Page | What others use of it |
+| --- | --- |
+| [The builder's state](state.md) | `atEntry`, `canBe`, `constant`, `edge`, `endBlock`, `finish`, `float`, `here`, `isVague`, `isValue`, `lacksLine`, `mark`, `memory`, `new`, `newBlock`, `note`, `number`, `onStack`, `popLine`, `pushLine`, `setMemory`, `startBlock`, `truth`, `variable`, `zero` |
+| [Start and end](start.md) | `begin`, `exit`, `offset`, `setHome` |
+| [Statements and blocks](flow.md) | `branch`, `goto`, `stmts`, `word` |
+| [Building expressions](exprs.md) | `expr`, `load`, `opFor` |
+| [Places and checks](places.md) | `addr`, `element`, `inBounds`, `nilCheck`, `placeOf`, `pointer`, `slicing` |
+| [Converting numbers](convert.md) | `convert` |
+| [Building stores](stores.md) | `assign`, `assignment`, `clear`, `copyTo`, `hush`, `move`, `put`, `shares`, `store` |
+| [New objects](heap.md) | `flush`, `newObject`, `roundUp`, `toHeap`, `typeWord` |
+| [Building calls](calls.md) | `call`, `callRuntime`, `callStmt`, `newName`, `newPlace`, `newTemp`, `resultOf`, `resultPlace` |
+| [Three kinds of defer](defers.md) | `deferStmt`, `mayOpen`, `openExit`, `recovery`, `startOpen` |
+| [Appending to lists](append.md) | `grow` |
+| [Type assertions](assertions.md) | `assert`, `assertStmt` |
+
+`SLICINGS`, which the expressions ask for, is a list on the page of places.
+
+To begin, write this page, `build`, and `stmt` and `exprOf` with a few operations each. Let everything else stop with a message. Then each function that you can build tells you which part is missing in the next one.
 
 ## Blocks
 

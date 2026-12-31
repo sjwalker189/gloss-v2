@@ -103,6 +103,15 @@ roomFor(x):
         rooms[x] <- r
     return rooms[x]
 
+roomType(e, k):
+    a <- "struct { _ [0]uintptr; _ ["
+        + text(k) + "]"
+    return Type(kind: STRUCT, align: 8,
+        size: roundUp(e.size * k, 8),
+        pointers: e.pointers,
+        text: a + e.text + " }",
+        link: a + e.link + " }")
+
 tryRoom(r, n, first, ready, old, l):
     r.taken <- true
     unused <- newBlock()
@@ -132,7 +141,7 @@ tryRoom(r, n, first, ready, old, l):
     return more
 ```
 
-`roomType(e, k)` is the type of an array of k elements e. The room is taken if the new length fits, if nobody has it yet, and if the list was empty. `r.used` is asked at run time, for the append may be in a loop. Each variable has one room, used by the first append in the source that gets here.
+`roomType` is an array of k elements e, behind an array of `uintptr` without elements. That one takes no room, but it aligns the whole to 8 bytes, as memory from `growslice` would be. The room is taken if the new length fits, if nobody has it yet, and if the list was empty. `r.used` is asked at run time, for the append may be in a loop. Each variable has one room, used by the first append in the source that gets here.
 
 The memory is cleared, since the frame may hold anything, and the collector will look at it.
 

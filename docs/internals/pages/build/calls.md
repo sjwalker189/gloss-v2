@@ -115,7 +115,7 @@ The order counts: the function or the interface first, then the arguments, left 
 
 `n.alive` are variables that must be seen as used until the call returns, such as one whose address was passed as a number.
 
-A tail call has no frame of its own, so its size is 0. The compiler uses it only in small functions that pass a method on to another receiver.
+A tail call has no frame of its own, so its size is 0. The compiler uses it only where a function without arguments and results is known to assembly and to Gloss, and the one form calls the other. So it is always a call by name.
 
 ## Arguments
 
