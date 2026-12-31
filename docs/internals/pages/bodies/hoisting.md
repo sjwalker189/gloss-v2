@@ -22,9 +22,18 @@ The writer has a list `held` of pairs: a node, and the variable that has its val
 | Fields | Of | What they are |
 | --- | --- | --- |
 | `chain`, `optional` | an expression | for one that ends a chain with `?.`: the selector that has the `?.`; and whether a selector is written with `?.` |
-| `echoes`, `place` | a call of `echo` | the expression whose value it prints; and its file and line, as text |
+| `echoes`, `place` | `echo x` or `echo(x)` as an expression | the expression whose value it prints; and its file and line, as `area.gl:12` |
 | `message` | a `todo` | the expression in it, or `none` |
 | `changes` | a selector | whether it is a method with `&self`, which can change what it is called on |
+
+{{check bodies-elsewhere}}
+| Procedures | What they do | Page |
+| --- | --- | --- |
+| `typeOf`, `expr`, `direct`, `conv`, `convertIn`, `isBlank` | an expression and its type | [Expressions](expressions.md) |
+| `as`, `implicit`, `default`, `zero`, `tagTest`, `payload`, `variantOf`, `variantValue`, `unionOf` | conversions, enums and unions | [Expressions](expressions.md#a-value-in-an-enum) |
+| `argument`, `callTo`, `isPointer` | an argument that may be a name only, calls by symbol, pointers | [Calls](calls.md) |
+| `stmt`, `written`, `ifStmt`, `beginIf`, `endIf`, `returnValue` | statements | [Function bodies](statements.md#statements) |
+| `emit`, `begin`, `finish`, `scopeAt`, `addLocal`, `localOf` | the writer's list, scopes and locals | [Function bodies](statements.md#the-writer) |
 
 ```pseudo | A temporary is called .t1, .t2 and so on, which no program can write.
 held(b, n):
@@ -74,7 +83,6 @@ needsHoist(b, n):
                 and pipesFirst(b, n):
             return true
     if n is TodoExpr, MatchExpr,
-            SwitchExpr,
             TryExpr or StmtExpr:
         return true
     if n is ArrowFn, FnLit or Block:
@@ -122,7 +130,7 @@ exprStmt(b, e):
     if e is TryExpr:
         return try(b, e, none)
     if e is TodoExpr: return todo(b, e)
-    if e is MatchExpr or SwitchExpr:
+    if e is MatchExpr:
         return otherChapter(e)
     hoist(b, e)
     if held(b, e) /= none: return none
@@ -176,7 +184,7 @@ hoist(b, n):
     if n.chain /= none: return chain(b, n)
     if n is TryExpr, TodoExpr or StmtExpr:
         return asValue(b, n)
-    if n is MatchExpr or SwitchExpr:
+    if n is MatchExpr:
         return otherChapter(n)
     hole <- none
     if n is BinaryExpr and n.op = "|>"
@@ -293,6 +301,7 @@ A value can stay where it is if it has no call, cannot panic, and reads nothing 
 calleeFirst(b, n, ch):
     if n is ParenExpr:
         return calleeFirst(b, n.inner, ch)
+    if n.instance /= none: return none
     if n is InstantiateExpr:
         return calleeFirst(b, n.base, ch)
     if n is NameExpr:
@@ -538,6 +547,7 @@ isFixed(a):
 fixedCallee(n):
     if n is ParenExpr:
         return fixedCallee(n.inner)
+    if n.instance /= none: return true
     if n is InstantiateExpr:
         return fixedCallee(n.base)
     if n is NameExpr:
@@ -812,18 +822,19 @@ echo(b, n):
     t <- default(typeOf(b, x))
     v <- temp(b, t, n)
     define(b, v, conv(b, x, t))
-    at <- exprConst(pos: n.pos,
-        type: basic("string"),
-        value: quoted(n.place))
-    emit(b,
-        stmtExpr(x: callTo("Gloss_echo",
-        n.pos,
-        [at,
-            implicit(n.pos, t,
-                basic("any"),
-            localOf(b, v))])))
+    emit(b, echoed(n.pos, n.place,
+        implicit(n.pos, t, basic("any"),
+            localOf(b, v))))
     hold(b, n, v)
     return none
+
+echoed(pos, place, x):
+    at <- exprConst(pos: pos,
+        type: basic("string"),
+        value: quoted(place))
+    return stmtExpr(
+        x: callTo("Gloss_echo", pos,
+            [at, x]))
 
 todo(b, n):
     if n.message /= none:
@@ -867,7 +878,7 @@ widen(b, n, c):
     return none
 ```
 
-`echo` prints the value of an expression with its file and line, and gives the value. `todo` panics, and so has no value that anyone can use.
+`echo` prints the value of an expression with its file and line, and gives the value. As a [statement](statements.md#statements), `echo x;`, it needs no variable for that: `x` is converted to `any` and handed over. `todo` panics, and so has no value that anyone can use.
 
 An `int | string` for a place that takes `int | string | bool` is not another view of the same bytes: the numbers and fields of the members differ. So there is one `if` for each member. A union with `nil` alone keeps the 0, because the zero value of the wider one is `nil` too.
 

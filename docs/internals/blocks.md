@@ -69,7 +69,8 @@ is held to is in the last column.
 | `bodies-written` | fence | such a function. What it becomes is shown below it | the same |
 | `bodies-facts` | check | the fields that the pseudocode reads of what the checker left. Several tables have each once | the pseudocode, and `running/bodies`, which makes the records |
 | `bodies-words` | check | the words that no page defines, all of them | `running/bodies/host.gl` |
-| `bodies-others` | check | the kinds of nodes that chapters 3.5 and 3.6 leave to others | the bodies of the tree |
+| `bodies-others` | check | the kinds of nodes that chapters 3.5 and 3.6 leave to others, or that no body has: "nowhere" in the third column | the grammar's list of kinds, the bodies of the tree, and `running/bodies/apart.txt` |
+| `bodies-elsewhere` | check | the procedures that a page takes from the other pages of 3.5 and 3.6, with a link to the page in the third column | the pseudocode |
 | `bodies-planted` | check | mistakes of `running/bodies/planted.txt` | the made programs, which show each of them |
 | `bodies-broken` | check | a program that the compiler gets wrong, and what it says or the program prints | the compiler |
 | `stmts-steps` | fence | `main`, or statements: each statement of the walk with the names that it declares | the pseudocode, run |

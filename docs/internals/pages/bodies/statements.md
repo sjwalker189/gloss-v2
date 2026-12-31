@@ -5,7 +5,7 @@ need: Required. A first version can leave out labels, `defer` with a block, and 
 chapter: 3.5
 place: 1
 
-{{dump unitform Body area :: 0000 :: _tag | stmtAssign, stmtSwitch, exprFieldVal | How the body of `area` begins in the [[unit]]: offset, bytes, field, value. A name stands only where a variable is declared. `useLocal` with 0 is `s`.}}
+{{dump unitform Body area :: 0000 :: _tag | stmtAssign, stmtSwitch, exprFieldVal | How the body of `area` begins in the [[unit]]: offset, bytes, field, value. A name stands only where a variable is declared. `useLocal` with 0 is `s`. The switch is what the `match` becomes, by [[3.7]].}}
 
 The [[checker]] leaves `area` as a tree of nodes, as the program was written, with tables beside it: this name is that variable, this expression has this type. The [[back end]] takes a row of numbered elements, `stmtAssign`, `exprFieldVal` and so on, whose bytes [the page of unit codes](../ref/unit-codes.md) gives. This chapter is about the way from one to the other. Three things make it more than copying:
 
@@ -24,6 +24,8 @@ The pseudocode makes the elements as records, one for each code, with the names 
 - A type is the record of the type. How types, objects and dictionaries are written is the subject of [[3.3]]. A `convRTTI` or an `rtype` is the type, or the two types, that it is about.
 - A block has the places where its scope opens and closes.
 
+A few records are no elements and only carry something from one procedure to another: `Typed` has an expression and its type, `Held` a node and its variable, `Into` the variable that a block's value goes to, `Return` says that it goes out of the function. Their fields are named where they are made.
+
 An element refers to another function's body where a function without a name begins. That body is an element of its own.
 
 ## What the checker has left
@@ -36,11 +38,13 @@ A node has its kind, as in [the syntax tree](../tree/tree.md), and fields for it
 | `pos`, `end`, `children`, `text` | a node | the place of its first byte, that of its last byte, its parts in the order of the text, and its text |
 | `top` | a name | the declaration at the top of the file that it stands in |
 | `block`, `value`, `returns` | a function | its block, or the expression behind `=>`; the types of its results |
-| `stmts`, `tail`, `defers`, `recovers` | a block | its statements; [the one that is its value](../tree/answers.md#the-tail), or `none`; whether a `defer` stands in it; whether one of those can recover a panic |
+| `stmts`, `tail`, `defers`, `recovers` | a block | its statements; [the one that is its value](../tree/answers.md#the-tail), or `none`; whether a `defer` stands in it; whether one of those can recover a panic. The [body that the writer makes](#the-writer) is a `Body` and no node |
 | `names`, `values`, `targets`, `target`, `op` | a declaration, an assignment | the left sides and the right sides. `target` is that of `x++`. `op` is empty for `=`, and `+` for `+=` |
 | `init`, `condition`, `then`, `elseIf`, `elseBlock`, `post`, `body` | `if` and `for` | their parts, or `none` |
 | `over`, `vars`, `varsPos` | `for x in y` | `y`, the variables, and the place of the first. `vars` of a function are its receiver, parameters and results |
-| `label`, `stmt`, `expr` | a statement | a label, or that of a loop; the statement behind it; the expression that is a statement |
+| `label`, `stmt`, `expr` | a statement | a label, that of the loop that it stands before, or that which a `break` names; the statement behind a label; the expression that is a statement |
+| `leaves`, `through` | a `break` | without a label: the loop that it ends; and whether a `match`, or a label that is before no loop, stands between the two |
+| `leftThrough`, `start` | a loop | whether a `break` with `through` ends it; the number of bytes before it in the file |
 | `forever`, `goes`, `gives` | a loop, a tail | whether it is a `loop`. The other two are empty, and [filled by the writer](hoisting.md#blocks-that-have-a-value) |
 | `name`, `type`, `global`, `fixed`, `symbol` | a variable | `fixed` is true for a `val` and for a parameter that cannot change. `symbol` is the full name of a global object |
 
@@ -59,7 +63,14 @@ Of a type:
 | `becomes`, `class`, `mayBeText` | the default type of an untyped one; "whole", "float" or "other"; whether it is a `string` or a list of `u8` or `i32` |
 | `args`, `origin`, `package`, `hasMethods`, `isPointer` | its type arguments; the generic type; the path of its package; whether it has methods; whether it is a pointer |
 
-The pseudocode is written like that of [the chapter on operands](../operands/modes.md#how-to-read-the-pseudocode), and is held to the compiler in the same way: a check of the site runs it for each function of the tree. `x is A, B or C` asks for one of several kinds. These words are defined on no page:
+The pseudocode is written like that of [the chapter on operands](../operands/modes.md#how-to-read-the-pseudocode), and is held to the compiler in the same way: a check of the site runs it for each function of the tree. Four rules are needed here besides:
+
+- `x is A, B or C` asks for one of several kinds, and all that the list has belongs to the one question. `x is A or B and c` is `(x is A or B) and c`. Else `and` binds more than `or`.
+- What is given to a procedure or a record is worked out from left to right. The order counts, since many of them write statements or add a local.
+- `l[i:j]` ends with the list, if `j` is beyond it.
+- Two variables, types or nodes are `=` if they are the same one, not if they look alike. `index` and `in` ask the same way.
+
+`legacy` is true in [the packages with the older rules](../ref/path-rules.md) and those of the runtime. These words are defined on no page:
 
 {{check bodies-words}}
 | Word | What it gives |
@@ -67,13 +78,25 @@ The pseudocode is written like that of [the chapter on operands](../operands/mod
 | `len(l)`, `last(l)`, `indexes(l)` | how many items; the last one; the list 0, 1 and so on, one for each item |
 | `index(x, l)` | the place of `x` in the list, or `none` |
 | `text(n)`, `join(l, s)` | the number in digits; the texts of the list with `s` between them |
-| `quoted(s)`, `unquoted(s)` | the text with quotes, as a constant's value is written; without the quote at each end |
+| `quoted(s)`, `unquoted(s)` | the string constant with the text `s`: the file has the bytes of `s` as they are, and the quotes are only written here to tell it from a number; the text without the quote at each end |
 | `basic(name)`, `pointerTo(t)` | the record of the type with this name; that of `*t` |
-| `binaryOp(op)`, `unaryOp(op)` | the name of the back end's operation: `OADD` for `+`, `ONOT` for `!` |
+| `binaryOp(op)`, `unaryOp(op)` | the name of the back end's [operation](../ref/unit-codes.md): `OADD` for `+`, `ONOT` for `!`. As a prefix both `^` and `~` are `OBITNOT` |
 | `before(p, q)` | whether `p` is the earlier place |
-| `symbolPath(p)` | the path as [it is in a symbol](../backtypes/types.md) |
-| `flagBits(marks)` | the bits of [the attributes](../ref/unit-codes.md#attributes-as-bits), as one number |
+| `symbolPath(p)` | the path as it is in a symbol, by [`prefix`](../backtypes/types.md#names-and-packages) |
+| `flagBits(marks)` | the bits of [the attributes](../ref/unit-codes.md#attributes-as-bits), joined with `or`: two attributes can have a bit in common |
+| `isSpace(c)` | whether `c` is a space, a tab or the end of a line |
 | `otherChapter(n)` | nothing here: a kind of node of another chapter |
+
+And these are on the next pages. For a first program each is one line: nothing is hoisted, and `conv` is `expr` with a conversion around it.
+
+{{check bodies-elsewhere}}
+| Procedures | What they do | Page |
+| --- | --- | --- |
+| `typeOf`, `expr`, `direct`, `conv` | the type of an expression; its element; the same with several results left apart; its element for a place of a type | [Expressions](expressions.md#three-questions) |
+| `as`, `implicit`, `default`, `zero`, `newNumber` | the conversion of an element; the same if one is needed in any case; the type of an untyped constant; a zero value; the number of a copy | [Expressions](expressions.md#conversions) |
+| `callTo`, `isTuple` | a call of a function by its symbol; whether the type is a tuple | [Calls](calls.md) |
+| `plain`, `needsHoist`, `hoist`, `held` | a statement and before it what it needs; whether something must go before; its writing; the variable that has the value | [Hoisting](hoisting.md) |
+| `exprStmt`, `tailStmt`, `sendTail`, `tailValue`, `echoed` | an expression as a statement; the last statement of a block; the note on it; its value; `echo` | [Hoisting](hoisting.md#blocks-that-have-a-value) |
 
 ## The writer
 
@@ -217,6 +240,10 @@ written(b, s):
         emit(b, stmtCall(pos: s.pos,
             op: "ODEFER",
             call: deferred(b, s)))
+    else if s is EchoStmt:
+        emit(b, echoed(s.pos, s.place,
+            conv(b, s.value,
+                basic("any"))))
     else: otherChapter(s)
 ```
 
@@ -225,13 +252,16 @@ written(b, s):
 {{check bodies-others}}
 | Kind | What it is | Where |
 | --- | --- | --- |
-| `MatchExpr`, `IfPattern` | `match`, and `if val P = x` | [[3.7]] |
+| `MatchExpr`, `IfPattern`, `DeclarePattern` | `match`, `if val P = x`, and `val [a, b] = xs` | [[3.7]] |
+| `IsExpr`, `AndPattern` | `x is T`, and an `&&` whose right side knows by it that `x` is a `T` | [[3.7]] |
 | `ForOther`, `YieldStmtOther` | a loop over an iterator, and `yield` | [[3.8]] |
 | `Element` | `<Div>…</Div>` | [[3.9]] |
 | `TypeDecl` | a type inside of a function. Nothing is written in its place: it is an object of the package with a number behind its name | [[3.3]] |
 | `ContextName` | the word `context` | a call of the prelude's `Gloss_context`, and `Gloss_setContext` with a copy after a change |
 | `GoStmtOther`, `SendStmtOther`, `SelectStmtOther`, `GotoStmtOther` | statements of the [[base layer]] | `stmtCall` with `OGO`, `stmtSend`, `stmtSelect` and `stmtBranch` with `OGOTO`, field by field |
-| `FieldExpr` | here one that finds its field in an embedded struct, which only the base layer has | one `exprFieldVal` for each step |
+| `FieldExpr` | here one that finds its field or method in an embedded struct, which only the base layer has | one `exprFieldVal` for each step |
+| `Literal`, `RangeExpr`, `TypeExpr` | a constant, about which `expr` asks before it looks at the kind; what stands around the `e` of `for x in e`, of which `over` is the `e`; a type | nowhere |
+| `SwitchStmt`, `SwitchExpr`, `MatchesExpr`, `FallthroughStmt` | older forms, which the parser knows only to say what to write instead | nowhere |
 
 ### Declarations and assignments
 
@@ -494,6 +524,9 @@ elseOf(b, s):
 ```pseudo | Loops with a condition.
 loop(b, s):
     append s.gives to b.loops
+    if s.leftThrough and s.label = none:
+        emit(b, stmtLabel(pos: s.pos,
+            label: loopLabel(s)))
     if s.over /= none:
         emit(b, rangeLoop(b, s))
     else: emit(b, forLoop(b, s))
@@ -610,6 +643,8 @@ mapType(t):
 jump(b, s):
     label <- s.label
     if s is BreakStmt:
+        if label = none and s.through:
+            label <- loopLabel(s.leaves)
         if s.value /= none:
             to <- last(b.loops)
             tailValue(b, s.value, to)
@@ -619,6 +654,10 @@ jump(b, s):
     emit(b, stmtBranch(pos: s.pos,
         op: op, label: label))
     return none
+
+loopLabel(s):
+    return s.label
+        ?? ".brk" + text(s.start)
 
 labeled(b, s):
     n <- s.stmt
@@ -658,6 +697,13 @@ deferred(b, s):
 
 A label can be before any statement, but the back end can only leave a loop or a switch by one. So a block with a label becomes a switch without a value, whose only case has no values and always runs. If a loop with a label hoists something, that comes before the label.
 
+This has a price. A `break` without a label ends the nearest loop, and in the unit the nearest loop or switch. In `for { a: { if c { break; } g(); } }` it would end the block only. So this `break` gets a label, and the loop gets one too if it has none: `.brk` and the place of the loop in the file, which no program can write. A `match` is a switch in the unit as well, and there it is the same.
+
+{{check bodies-written}}
+| Program | The body of `f` |
+| --- | --- |
+| `fn f(c: bool) { for { a: { if c { break; } next(); } } }` | `.brk: for { a: switch { { if c { break .brk; } next(); } } }` |
+
 `defer` takes a call. A block after `defer` becomes a function without a name, which is called.
 
 ## Functions without a name
@@ -688,6 +734,8 @@ closure(b, f, pos, t, body):
 ```
 
 The inner writer collects the captured variables while it writes the body. Only when that is done is the list known, and `useOf` asks the outer writer for each. If the outer one does not have the variable either, that captures it too.
+
+`returns` has the types of the results of the function in the source. The `results` of the writer are the same list. The `results` of an expression are another thing, those of a call that has several.
 
 An arrow function whose result is `void` returns a value all the same: a struct without fields, which takes no bytes. Such functions come about where a generic function has a result `R` and `R` is `void`.
 

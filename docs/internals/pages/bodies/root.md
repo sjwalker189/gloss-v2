@@ -14,6 +14,7 @@ It has four parts, and [the page of codes](../ref/unit-codes.md) has their bytes
 {{check bodies-facts}}
 | Fields | Of | What they are |
 | --- | --- | --- |
+| `alone` | an object | whether its declaration declares nothing else, as `var a, b: int` does |
 | `path`, `files`, `exports`, `cgo` | the package | its import path; its files with, for each, the names of its `export fn`; the comment lines that begin with `#cgo_` |
 | `order` | the package | its variables with initial values, [in the order in which they are set](../stmts/order.md): each has `vars` and a `value` |
 | `inits` | the package | its functions `init`, in the order of the source |
@@ -81,6 +82,14 @@ decls(p):
     return out
 ```
 
+{{check bodies-elsewhere}}
+| Procedures | What they do | Page |
+| --- | --- | --- |
+| `writer` | what writes a function | [Function bodies](statements.md#the-writer) |
+| `typeOf`, `conv`, `direct` | the type of an expression, and its element | [Expressions](expressions.md#three-questions) |
+| `atOnce` | a function without a name that is called where it stands | [Calls](calls.md#defaults) |
+| `needsHoist` | whether it needs statements | [Hoisting](hoisting.md#what-has-to-go) |
+
 ## Initial values
 
 A global variable with a value gets it before `main` runs. Each entry has the variables, one or several, and an expression, as in an assignment. The back end makes [[one function of all entries => 3.41]], or puts constants into the file directly. The order is [that of what needs what](../stmts/order.md), and the front end has fixed it.
@@ -107,7 +116,8 @@ said(p, o):
     name <- ""
     std <- false
     for m in o.marks:
-        if o is not Method and m.name in
+        if o is not Method and o.alone
+                and m.name in
                 ["linkname",
                     "linknamestd"]:
             name <- m.text
@@ -119,7 +129,7 @@ said(p, o):
         linkname: name, std: std)
 ```
 
-This stands not in the root but with each function, in the [[section]] of objects behind the type. `@linkname("runtime.x")` gives the function another [[symbol]]. Without a text it is the usual one, which then can be used from elsewhere. [[3.17]] says what this is for. On a method both attributes do nothing. The flags are the bits of [the table of attributes](../ref/unit-codes.md#attributes-as-bits), added up.
+This stands not in the root but with each function, in the [[section]] of objects behind the type. `@linkname("runtime.x")` gives the function another [[symbol]]. Without a text it is the usual one, which then can be used from elsewhere. [[3.17]] says what this is for. On a method both attributes do nothing, and neither do they for a declaration of several variables. The flags are the bits of [the table of attributes](../ref/unit-codes.md#attributes-as-bits), joined with `or`. They must not be added: `@nosplit` is 40 and `@nocheckptr` 32, and both together are 40.
 
 ## Pragmas
 
@@ -150,7 +160,7 @@ wordsOf(s):
     for i from 0 to len(s) - 1:
         c <- s[i:i + 1]
         if quoted or c /= '"'
-                and c /= " ":
+                and not isSpace(c):
             w <- w + c
             if c = '"':
                 append w to out
@@ -167,7 +177,7 @@ wordsOf(s):
     return out
 ```
 
-For each `export fn` there are two symbols: the slot with the address that C calls, and the function that goes there. The other lines come from [[foreign functions]]. They are split at spaces, and what is in quotes stays one word with its quotes. Only the library of `cgo_import_dynamic` loses them, because the linker takes that word as it is.
+For each `export fn` there are two symbols: the slot with the address that C calls, and the function that goes there. The other lines come from [[foreign functions]]. They are split at spaces and tabs, and what is in quotes stays one word with its quotes. Only the library of `cgo_import_dynamic` loses them, because the linker takes that word as it is.
 
 ## Functions that the compiler adds
 

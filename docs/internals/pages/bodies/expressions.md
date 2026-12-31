@@ -30,16 +30,25 @@ All that stands somewhere goes through `conv`: arguments, sides of an assignment
 | `member` | the number of the member of a union that a constant goes to |
 | `narrowed` | the wider type `?T` or `?*T`, if [a test before](../stmts/narrowing.md) has made it a `T` or `*T` here |
 | `variant`, `index` | the enum's variant that the name stands for: a record with the type and the number. `index` is also what stands in the brackets of `a[i]` |
-| `object`, `instance` | what a name stands for; and the function with its type arguments, if it is generic |
+| `object`, `instance` | what a name stands for; and the function with its type arguments, if it is generic. `Some` and `Option<int>.Some` as values have both a `variant` and an `instance` |
 | `isNil`, `hasPlace` | whether it is the word `nil`; whether `&` can take its address |
 | `asks` | the type, or the type and field, of a question that the back end answers: the size, the alignment, the offset of a field, whether there is no zero value |
-| `inner`, `base`, `left`, `right`, `rightWider` | what is in the parentheses; what is before the dot or bracket; the operands of `+`; and whether the right one's type takes values of the left one's |
+| `inner`, `base`, `left`, `right`, `rightWider` | what is in the parentheses; what is before the dot, the bracket or the type arguments (`none` if the parser has read `c.f<T>` as a type: then there is an `instance`); the operands of `+`; and whether the right one's type takes values of the left one's |
 | `low`, `high`, `limit` | the bounds of `a[low:high]`, or `none` |
 | `elements`, `entries`, `spread` | the values of a list; the pairs of `{...}`; whether one has `...` before it |
 | `keyPos`, `field`, `at` | of an entry of `{...}`: the place of its key, the number of its field, and its own place |
 | `pieces`, `x` | the parts of a template: each a text, or an expression `x` |
 | `selects` | what a selector finds: a field, or a method |
 | `isBool` | of a parameter of a type that is a constant: whether it is a `bool` and no `int` |
+
+{{check bodies-elsewhere}}
+| Procedures | What they do | Page |
+| --- | --- | --- |
+| `call`, `callInstance`, `callTo`, `pipeline` | a call in the source, and two that the writer makes: of a generic function, and of one by its symbol; `x \|> f` | [Calls](calls.md) |
+| `receiver`, `fitted`, `methodOf` | the value before the dot as a method wants it; whether an address has to be taken or followed; the method | [Calls](calls.md#receivers-and-methods) |
+| `defaultOf`, `spreadLit` | the default value of a field; a struct from others | [Calls](calls.md#defaults) |
+| `funcLit`, `localOf` | a function without a name; a variable by its number | [Function bodies](statements.md#functions-without-a-name) |
+| `held` | the variable that has the value, if it has been worked out before | [Hoisting](hoisting.md#the-data) |
 
 ## The type
 
@@ -97,6 +106,7 @@ convert(b, e, t, implicit):
         return convertIn(b, e, t,
             implicit)
     if e.instance /= none
+            and e.variant = none
             and e is NameExpr or FieldExpr
             and t.under is Signature:
         return exprFuncInst(pos: e.pos,
@@ -163,6 +173,8 @@ These are the questions of `convertIn`, in order:
 4. A union gets [a struct with a tag](#a-union).
 5. A `?*T` from a `*T` is the variant `Some`, which has the pointer as its only field, and is [[a single pointer in memory => 3.2]].
 6. All else is an `exprConvert`: numbers, strings and lists, and a value for an interface. For the last the reader finds the type's descriptor or its [[interface table]].
+
+`implicit` names three things: the field that the checker has set, the argument that says who wrote the conversion, and below a procedure that makes one.
 
 `rawptr` is a pointer that points to nothing known. Questions 5 and 6 let it through to and from a `?*T`, as if it were a `*T`.
 
@@ -293,18 +305,19 @@ asked(e):
         list: a.type)
 
 bare(b, e):
-    if e.variant /= none:
+    if e.variant /= none
+            and e.instance = none:
         return variantValue(b,
             e.variant.type,
             e.variant.index,
             e.pos, [])
+    if e.instance /= none:
+        return exprFuncInst(pos: e.pos,
+            object: e.instance)
     if e is NameExpr: return named(b, e)
     if e is FieldExpr: return field(b, e)
     if e is InstantiateExpr:
-        if e.instance = none:
-            return field(b, e.base)
-        return exprFuncInst(pos: e.pos,
-            object: e.instance)
+        return field(b, e.base)
     if e is CallExpr: return call(b, e)
     if e is BinaryExpr:
         return binary(b, e)
@@ -352,15 +365,19 @@ named(b, e):
         return exprGlossConstParam(
             pos: e.pos, parameter: o.type,
             isBool: o.isBool)
-    if e.instance /= none:
-        return exprFuncInst(pos: e.pos,
-            object: e.instance)
     return exprGlobal(object: o.symbol)
 
 field(b, e):
     if e.object /= none:
         return named(b, e)
     s <- e.selects
+    if s is Method
+            and e.base.mode = "TypeExpr":
+        t <- typeOf(b, e.base)
+        how, to <- fitted(s, t)
+        return exprMethodExpr(type: t,
+            how: how, pos: e.pos,
+            method: methodOf(e, s, to))
     if s is Method:
         x, to <- receiver(b, e, s)
         return exprMethodVal(x: x,
@@ -418,6 +435,8 @@ common(b, e):
         return all
     return x
 ```
+
+`Point.sum`, with a type before the dot, is a function whose first parameter is the receiver. `exprMethodExpr` has the type and the method. `(*Point).sum` is legal too, although `sum` takes no pointer, and then `how` is the same "dereference" as in [a call](calls.md#receivers-and-methods).
 
 `x == nil` for a union asks for its tag, and 0 is `nil`. For all others both sides are brought to one type. `common` has the rules: a side with a type wins over one without. If both have one, that of the side that can take the other's value wins, as with an `any` and an `int`. A shift takes nothing from its right side, which can have a type of its own.
 
@@ -774,13 +793,21 @@ objectFields(b, e, u):
     return parts
 ```
 
-A struct in braces is written with the numbers of its fields if a field has a name or if a default has been added, and without them if not. Fields that are left out and have no default get zeros from the back end. An entry `{x}` is a key without a value: the name is both.
+A struct in braces is written with the numbers of its fields if a field has a name or if a default has been added, and without them if not. Fields that are left out and have no default get zeros from the back end.
+
+What an entry without a name is depends on the type. In a struct it is the value of the field at its place, and what the variable in it is called says nothing: `{b, a}` gives the first field the value of `b`. In a list or an array it is the next element. A map has none.
+
+A name before the colon is a field in a struct. In a map whose keys are strings `{name: v}` has the key `"name"`. If the keys have another type, `name` is a constant or a variable, and the key is its value. The checker has settled this: `const` is the key in the first case and for a constant, and `object` is the variable. (In [the base layer](../ref/path-rules.md) the name is never a text.)
 
 {{check bodies-written}}
 | Program | The body of `f` |
 | --- | --- |
 | `fn f(xs: List<int>) List<int> { return [1, ...xs, 2, 3]; }` | `return append(append(List<int>{1}, ...xs), 2, 3);` |
-| `fn f(x: int) Point { return {x}; }` | `return Point{0: x, 1: 2};` |
+| `fn f(b: int) Point { return {b}; }` | `return Point{0: b, 1: 2};` |
+| `fn f(x: int, y: int) Point { return {y, x}; }` | `return Point{y, x};` |
+| `fn f(n: int) Map<int, bool> { return {n: true}; }` | `return Map<int, bool>{n: true};` |
+| `fn f(n: int) Map<string, bool> { return {n: true}; }` | `return Map<string, bool>{"n": true};` |
+| `fn f() fn(Point) int { return Point.sum; }` | `return Point.sum;` |
 | `fn f() Map<string, any> { return {"a": 1}; }` | `return Map<string, any>{"a": ‹any›(1)};` |
 | `fn f(n: int) int \| string { return n; }` | `return int \| string{0: 0, 1: n};` |
 

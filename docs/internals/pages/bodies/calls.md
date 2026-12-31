@@ -30,6 +30,17 @@ The checker has [matched arguments and parameters](../callsch/arguments.md) and 
 
 An argument that is only a name, `:x`, has no `value` but the `object`, and what a name has otherwise. The name before the colon is its `label`, and `to` is then the number of the parameter or field that it goes to.
 
+A function of the [[prelude]] is written here with its bare name, `Gloss_str`. It is an object of the package `gloss/prelude`, whatever the package that is compiled, and the unit has it as `gloss/prelude.Gloss_str`.
+
+{{check bodies-elsewhere}}
+| Procedures | What they do | Page |
+| --- | --- | --- |
+| `typeOf`, `expr`, `conv`, `convert`, `as`, `implicit`, `cast` | types, and expressions for a place of a type | [Expressions](expressions.md#conversions) |
+| `default`, `zero`, `variantOf`, `variantValue`, `runs`, `appended` | the type of an untyped constant, zero values, enums and lists | [Expressions](expressions.md#a-value-in-an-enum) |
+| `writer`, `begin`, `finish`, `addLocal`, `localOf`, `closure`, `returnValue` | a writer for a function, its statements and locals | [Function bodies](statements.md#the-writer) |
+| `several`, `elements` | the values of a call with several results, and of a tuple | [Function bodies](statements.md#declarations-and-assignments) |
+| `held`, `needsHoist` | the variable that has an expression's value; whether it needs statements | [Hoisting](hoisting.md) |
+
 ## Which kind of call
 
 ```pseudo | A call. The record Called is a call, or the right side of a pipe with its left side as an argument.
@@ -73,7 +84,8 @@ callOf(b, c):
         g <- f.base
     s <- none
     if g is FieldExpr: s <- g.selects
-    if s is Method:
+    if s is Method
+            and g.base.mode /= "TypeExpr":
         x, to <- receiver(b, g, s)
         callee <- Bound(x: x,
             method: methodOf(g, s, to))
@@ -155,17 +167,19 @@ receiver(b, e, s):
             x)
         t <- pointerTo(t)
     else: x <- conv(b, base, t)
-    how <- none
-    if isPointer(t) and not s.wantsPointer
-            and t.under is not Interface:
-        how <- "dereference"
-        t <- t.under.elem
-    else if s.wantsPointer
-            and not isPointer(t):
-        how <- "address"
-        t <- pointerTo(t)
+    how, to <- fitted(s, t)
     return exprRecv(x: x, pos: e.pos,
-        how: how), t
+        how: how), to
+
+fitted(s, t):
+    if isPointer(t)
+            and not s.wantsPointer
+            and t.under is not Interface:
+        return "dereference", t.under.elem
+    if s.wantsPointer
+            and not isPointer(t):
+        return "address", pointerTo(t)
+    return none, t
 
 isPointer(t):
     return t.isPointer
@@ -218,7 +232,7 @@ The type can differ too, if the value has the type under a named one. Then it is
 
 `dictionaryOf` says by which row of [the function's dictionary](../ref/unit-codes.md#whose-dictionary) the method is found: none for an interface or a type without type arguments, else the type with its arguments. A method with type parameters of its own is [a function](../methods/entries.md) with the receiver's type arguments before its own.
 
-An [[extension method]] is a function whose first parameter is the receiver.
+An [[extension method]] is a function whose first parameter is the receiver. So is `Point.sum` in `Point.sum(p)`: what stands before the dot is a type, and [the function that it gives](expressions.md#names-fields-and-operators) is called like any other.
 
 ## The arguments
 

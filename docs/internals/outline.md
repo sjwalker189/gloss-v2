@@ -369,8 +369,8 @@ importcfg lines; the archive's first member and its 60-byte header; packages, ob
 *After:* 3.3  
 *Sources:* `compiler/lib/importer`, `compiler/bin/glossc/front.gl`
 
-**3.5 Writing function bodies** (required, XL, 3 pages)  
-Page 1: the full grammar of a body: every statement, expression, assignment and declaration code, scopes, locals, closures. Page 2: names, constants, calls, conversions, literals, templates. Page 3: the private root: linknames, pragmas, initialization, declarations.  
+**3.5 Writing function bodies** (required, XL, 4 pages)  
+Page 1: the writer's record, what the checker has left, locals, scopes, statements, loops, labels, functions without a name. Page 2: types and conversions, constants, names, operators, enums and unions as structs, lists, maps, objects, templates. Page 3: calls, receivers, arguments by name, defaults, construction, built-in functions. Page 4: the private root: linknames, pragmas, initialization, declarations.  
 *Watch:* No written grammar exists; noder/doc.gl stops at "TODO: Define". It must be made from writer and reader together, and checked by a decoder that consumes every byte.  
 *Test:* The unit is read by the released back end (-glossunit): the program runs, and its -W=2 trees equal the real ones.  
 *After:* 3.4  
