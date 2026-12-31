@@ -268,7 +268,8 @@ declared: `run` does not implement `Run`. Two functions of a package,
 or two methods of a type, whose names differ only in the case of the
 first letter cannot both be declared if the lower-case one is `pub`
 (they are exported under one name); a type and a function may differ so
-(`struct Lexer`, `pub fn lexer`).
+(`struct Lexer`, `pub fn lexer`), and then nothing else is called `Lexer_`,
+nor is a second `pub` function `lexer_`.
 
 The program goes by the same names when it runs. `v.(I)`, and an arm
 of `match typeof(v)` that names an interface, ask whether the type `v`
@@ -414,7 +415,9 @@ in a package that declares them, without a warning.
 
 The toolchain's own packages that were translated from Go, and the
 runtime's, keep Go's names and find them by either case of the first
-letter. No other package does.
+letter. No other package does. What those packages have for each other and
+for the compiler has names that start with `Gloss_`, `pub` or not: no
+program can use one.
 
 For a `pub` constant or package variable the convention is a rule: it
 starts with an upper-case letter (`math.Pi`), and one declared
@@ -767,7 +770,26 @@ imported in two forms. When names clash, a local beats a name imported
 by `.{ }`, which beats one imported by `.*` (a local that hides an
 imported package gets a warning), and a name that two `.*` imports
 both export is an error only where it is used, also if the language has
-the name. Two things of one name in the lists of two `.{ }` are an error.
+the name. Two things of one name in the lists of two `.{ }` are an error,
+and so is a package or a name of a `.{ }` that is called as a declaration
+of the importing package is, in whichever of its files: give the package
+another name with `as`, and leave the name out of the list. (Of a `.*`, the
+package's own declaration is the one meant.)
+
+```gloss-error
+import std.math;
+import std.text.{split};
+
+fn math() int { 1 }
+fn split(s: string) string { s }
+
+fn main() {}
+```
+
+```output
+math is the name of a declaration of this package, which the import hides: write import std.math as another name
+split is the name of a declaration of this package, which the import hides: leave it out here, and write text.split
+```
 
 `gloss fmt` leaves imports as they are; `glosstool imports` writes them
 one a line in three groups, a blank line between them: the standard
@@ -1114,13 +1136,18 @@ A variable declared without a value holds its type's zero value:
 | an interface, a function | `nil` |
 | a union with `nil` | `nil` |
 
+So a variable of a function type or an interface may be declared without a
+value, and is `nil` until it is given one: calling it, or a method of it,
+panics.
+
 The default of a struct's field is no part of the struct's zero value:
 `var o: Options;`, a field of the type `Options` that is left out, an
 element of `make(List<Options>, 2)` and `m[k]` of a missing key all hold
 zeros. `Options()` has the defaults ([Structs](#structs)).
 
 A pointer `*T`, a `sync.Channel`, a `Result` and a union without `nil`
-have no zero value, and nor has a struct, array or tuple that holds one,
+have no zero value, and nor has a type declared from one of these
+(`type Parsed Result<int, string>`), a struct, array or tuple that holds one,
 an enum whose first variant does, and an [opaque type](#opaque-types)
 outside its package, as many of the standard library are
 (`sync.Guarded`, `regex.Regex`, `net.Conn`): their functions make them. Wherever a program would come by a value of such a type
@@ -1316,7 +1343,8 @@ elements: the first typed element gives the others their type, which
 they must fit, and untyped constants together take their default (`[1,
 2.5]` is a `List<f64>`).
 `[]` needs a type from its context. `...xs` inside a literal puts in
-the elements of the list `xs`.
+the elements of the list `xs`; `xs...` is only for a call's last
+argument.
 
 `xs[i]` is the element at `i`, counting from 0, and can be assigned
 to; `xs[i:j]` is the list of elements `i` up to `j`, sharing storage
@@ -1523,7 +1551,7 @@ written after `=` in its declaration, evaluated each time it is
 needed, and otherwise the zero value of its type. (In a generic struct
 it cannot depend on the type parameters, and it cannot make a value that
 needs the same default again.) The two forms do not mix. Where the context expects the struct type, the name may be left
-out: `{f: a}` or `{a, b}`.
+out: `{f: a}` or `{a, b}`, which gives every field too. `{}` is `T()`.
 
 `T(...v, f: a)` copies into the new value each field of the struct `v`
 that `T` has by the same name; later fields and spreads win over
@@ -1536,7 +1564,9 @@ fields are all comparable are compared with `==`, field by field.
 
 A field may be named by a keyword. `struct { ... }` without a name is
 an anonymous struct type, the same type wherever it is written with
-the same fields.
+the same fields: their names, types, tags and `pub`, in one order. A field
+that is not `pub` belongs to its package, so with one the struct is another
+type in each package that writes it.
 
 ```gloss
 import std.fmt;
@@ -1882,8 +1912,31 @@ fn main() {
 ```
 
 An interface may also list types, `~int | ~f64`, where `~T` means
-every type declared from `T`. Such an interface is only a constraint
-on a type parameter ([Generics](#generics)).
+every type declared from `T`. Such an interface, one that includes it, and
+one with `comparable` are only constraints on a type parameter
+([Generics](#generics)). A constraint is the type of no value: it is an error
+as the type of a variable, a field, a parameter, a result or an element, as a
+type argument, and in a conversion or a test. It may stand after `type`, which
+gives it another name.
+
+```gloss-error
+import std.cmp;
+
+interface Number { ~int | ~f64; }
+
+struct Range {
+	low: cmp.Ordered,
+}
+
+fn sum(xs: List<Number>) f64 { 0 }
+
+fn main() {}
+```
+
+```output
+cmp.Ordered is a constraint, and no value's type: it says what a type parameter may stand for, <T cmp.Ordered>
+Number is a constraint, and no value's type: it says what a type parameter may stand for, <T Number>
+```
 
 ### Unions
 
@@ -2166,9 +2219,11 @@ A constant declared without a type, like a literal, is *untyped*. An
 untyped numeric constant has no size: it is exact, however large, and
 takes the type its use needs, which must be able to hold it: beside a
 `u64` it is a `u64`, which `-1` and `^7` are not (`x &^ 7` clears
-bits). In `1 << n` with a variable `n` the 1 takes the type of its place
-too, which must be one of whole numbers: `f64(int(1) << n)`, not
-`f64(1 << n)`. A `u8` can't hold the 300 of `u8(300 << n)`, or the -1 of
+bits). Beside or as a `T ~int | ~f64` it must be a value of each type that
+`T` may be: `x == 2.0` and `return 2.0` are right, and `x == 2.5` is not. In `1 << n` with a variable `n` the 1 takes the type of its place
+too, which must be one of whole numbers, and all that a type parameter
+may be: `f64(int(1) << n)`, not `f64(1 << n)`, and `T(int(1) << n)` for a
+`T ~int | ~f64`. A `u8` can't hold the 300 of `u8(300 << n)`, or the -1 of
 `u8(-1 << n)`, whatever `n` is. In `string(1 << n)` it is an `int`. Where
 nothing gives a type, an integer constant is an `int`, a
 floating-point one an `f64`, a character a `rune`, a string a
@@ -2332,7 +2387,9 @@ gives the elements of the tuple `t` as arguments.
 
 A function with several **results** has a tuple as its result type,
 and `return a, b;` returns one. The call is used as a tuple, or its
-results are named apart: `val q, r = divmod(7, 2);`. A call, or a
+results are named apart: `val q, r = divmod(7, 2);`. A result that is a
+union does not become a wider one on the way, in an assignment, a `return`
+or an argument: `val a, b = f();` first, then use `a`. A call, or a
 pipeline into a function, that is the one argument of a function that
 takes several gives it each of its results: `f(divmod(7, 2))` is
 `f(3, 1)`. So it is with a function whose one parameter is variadic,
@@ -2795,7 +2852,9 @@ Strings and functions are shared.
 
 `matches(a, b)` reports whether two values of one type are equal all
 the way down: lists and maps by their contents, pointers by what they
-point to. It compares types `==` cannot.
+point to. It compares types `==` cannot. The two are of one type, and a
+constant has the other's, whichever of them comes first. `matches<any>(a,
+b)` compares values of any types.
 
 ```gloss
 import std.fmt;
@@ -3301,25 +3360,41 @@ constant's name counts for no case, whatever its value is. Where the arms
 test so many parts in so many combinations that the compiler can't tell in
 time whether one is missing, it says so, and asks for a `_` arm.
 
-An arm that no value can get to is an error where the compiler sees
-it: an arm after one that matches every value, and an arm whose
-pattern an earlier arm without a condition already has.
+An arm that no value can get to is an error: whatever it matches, the
+arms without a condition before it match already, one of them or several
+together. The constants are compared by their values, and an arm that names
+an interface, in a `match typeof(v)`, takes every type that implements it.
+A `_` at the end is no error, though the arms before it may leave nothing:
+it stands for what is not expected. (Behind an arm that is a `_` or a bare
+name itself it is one.) Where the arms combine in too many ways to tell in
+time, nothing is said.
 
 ```gloss-error
 import std.fmt;
 
-fn main() {
-	val n = 2;
+fn show(o: ?bool, n: int) {
 	match n {
-		1 => fmt.println("one"),
+		1 | 2 => fmt.println("few"),
+		2 => fmt.println("two"),
 		_ => fmt.println("other"),
-		1 => fmt.println("one again"),
+		3 => fmt.println("three"),
+	}
+	match o {
+		Some(true) => fmt.println("yes"),
+		Some(false) => fmt.println("no"),
+		Some(b) => fmt.println(b),
+		None => fmt.println("unknown"),
+		_ => fmt.println("never"),
 	}
 }
+
+fn main() {}
 ```
 
 ```output
+this arm is never reached: the arm 1 | 2 before it matches all that it does
 this arm is never reached: the arm _ before it matches every value
+this arm is never reached: the arms before it match all that it does
 ```
 
 As a statement, an arm is an expression, a statement or a block. As
@@ -4273,6 +4348,11 @@ operators:
 | `x?.f`, `x?.m()` | an `Option` | `None` when `x` is, else `Some` of the field or call; an Option inside is not wrapped again |
 | `x ?? d` | an `Option` | the `Some`'s value, else `d`, which is evaluated only then; `d` may itself be an Option, and then so is the whole |
 
+They are of the prelude's `Option` and `Result`, and of a type declared
+from one of them (`type Found ?int`). An enum of a program that has a
+`Some` and a `None` too, or an `Ok` and an `Err`, is one like any other,
+and none of the operators takes it: match on it.
+
 `x?` may be used only in a function that can return the failure (so not
 in the value of a package variable, or a default value):
 for an `Option`, one returning an `Option`; for a `Result<T, E>`, one
@@ -4382,7 +4462,9 @@ tasks: `send` waits until a `receive` takes the value, unless the
 channel was made with a buffer that has room. `receive` gives an
 `Option`, `None` once the channel is closed and empty, and `for v in
 channel` receives until then. `sync.select` waits on several channel
-operations at once.
+operations at once. (The `select` statement is of the runtime's own
+packages only, and a case there cannot receive into a union or a `?*T`
+that the channel's values would have to become.)
 
 Tasks share the variables they capture. Access to a shared variable
 from two tasks, one of them writing, must be guarded:
@@ -4487,13 +4569,15 @@ attribute without a value is `true`. Each attribute is written with its
 name: an element takes no spread, `{...props}`. `<>...</>` groups
 children without a tag of its own.
 
-What a function's attributes are given is evaluated in a function of its
-own, which calls the function, and so is what an element between its tags
-has as an attribute: a `return` or an `x?` there can't leave the function
-around the element, and is an error. So is a `return` in an attribute that
-is followed as it changes, as those of `gloss/ui`'s elements, and a
-`break`, `continue` or `yield` there or between the tags that would leave
-the loop or the function around the element. Write it before the element.
+Parts of an element are evaluated in functions of their own: an
+`{expression}` between the tags, an attribute that is followed as it
+changes, as those of `gloss/ui`'s elements, and what a function's
+attributes are given, with the attributes of the elements between its tags.
+A `return`, an `x?` or a `yield` there can't leave the function around the
+element, nor a `break` or `continue` the loop, and each is an error. So is
+a `defer`, which would run at the end of the part and not of that function.
+Write it before the element: `val n = x?;` and `<Div>{n}</Div>`. In an
+arrow function written there all of them have their usual meaning.
 
 ```gloss
 import std.fmt;

@@ -101,15 +101,15 @@ When the checker starts on a package, it makes these scopes. The steps around it
 | file | one for each file | the names of its imports, and `rawptr` if it imports `std.unsafe` | package |
 | and further in | as [the constructs of the language](finding.md#what-opens-a-scope) make them | type parameters, parameters, variables, local types | the scope around the construct |
 
-The scope of a file is **inside** that of the package, and not around it. So the name of an import hides a declaration of the package, in this one file:
+The scope of a file is **inside** that of the package, and not around it. So the name of an import would hide a declaration of the package, in this one file, and is refused:
 
 {{check types-finds}}
 | Program | Name | What the last use of the name is |
 | --- | --- | --- |
-| `import std.fmt; fn fmt() {} fn main() { fmt(); }` | `fmt` | refused: `fmt is an imported package here, and not a function: the import hides this package's own fmt in this file` |
+| `import std.fmt; fn fmt() {} fn main() { fmt(); }` | `fmt` | refused: `fmt is the name of a declaration of this package, which the import hides: write import std.fmt as another name` |
 | `import std.text.*; fn join() int { 1 } fn main() { val x = join(); _ = x; }` | `x` | `int` |
 
-In the first program the function `fmt` cannot be called from this file. The second shows the exception. `import std.text.*` brings all names of a package, and nobody can know them all, so a name that the package declares itself goes before them. The checker reaches this by taking such names out of the file's scope again, once all files have entered their declarations. Within the imports of a file, the name of a package and a name in `.{ }` go before one of a `.*`, in whatever order they stand. A name that two `.*` bring is entered for neither, and is [an error where it is used](finding.md#if-the-name-is-not-found), also if the prelude or the language has the name: `max` of `std.slices` and of `std.math` is not the `max` of the language. If two lists `.{max}` bring two objects, the second is an error at once, "max imported twice". The same object may come twice.
+In the first program the function `fmt` could not be called from this file, so [the import is an error](../resolve/names.md#every-other-name-of-an-import-has-to-be-its-own). The second shows the exception. `import std.text.*` brings all names of a package, and nobody can know them all, so a name that the package declares itself goes before them. The checker reaches this by taking such names out of the file's scope again, once all files have entered their declarations. Within the imports of a file, the name of a package and a name in `.{ }` go before one of a `.*`, in whatever order they stand. A name that two `.*` bring is entered for neither, and is [an error where it is used](finding.md#if-the-name-is-not-found), also if the prelude or the language has the name: `max` of `std.slices` and of `std.math` is not the `max` of the language. If two lists `.{max}` bring two objects, the second is an error at once, "max imported twice". The same object may come twice.
 
 `context` has a scope of its own because it is no declaration of any package. A package may declare another `context`, and then has that.
 

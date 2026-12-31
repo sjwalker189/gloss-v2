@@ -31,9 +31,9 @@ A name of the prelude gets into a program in one of these ways. They look in dif
 | --- | --- | --- |
 | `kit` | `fn Some(a: int) int { a } fn f() ?int { Some(1) }` | `a.gl:1:41: cannot use Some(1) (value of type int) as Option<int> value in return statement` |
 | `kit` | `struct Option { a: int } fn f(x: ?int) int { x ?? 1 } fn g(o: Option) int { o.a }` | accepted |
-| `kit` | `enum Slot { None, Some(int) } fn f(x: Slot) int { x ?? 1 }` | accepted |
+| `kit` | `enum Slot { None, Some(int) } fn f(x: Slot) int { x ?? 1 }` | `a.gl:1:51: cannot use ?? on x (variable of type kit.Slot): not an Option, which is an enum of its own, not the prelude's Option: match on the value` |
 
-The last row shows a fifth way, which asks for no name of a type. `??` and the postfix `?` take any enum with the variants they need: `Some` with one field and `None`, or `Ok` and `Err`. For `?` it may have no third. Where only the prelude's own will do, the table below says so.
+The last row has an enum with the right variants, and it is none all the same: `??`, `?.` and the postfix `?` are for the prelude's two enums. They take a type that is declared from one as well, `type Found ?int`. In most other places only the prelude's own will do.
 
 ## The names that the compiler knows
 

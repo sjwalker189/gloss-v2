@@ -1249,3 +1249,73 @@ is refused.
   error, as a field and an argument are: the last one counted. So are
   `children={...}` beside something between the tags, and `attrs={...}`
   beside an attribute that is an entry of it, as `data-id`. Take one out.
+- **An arm of a `match` that no value gets to** is an error whenever the
+  arms before it take all that it does, by one of them or together: the `2`
+  of `1 | 2 => ..., 2 => ...`, `Some(b)` behind `Some(true)` and
+  `Some(false)`, `n =>` behind every variant, a second `int` in a `match
+  typeof(v)`, and a type behind an interface that it implements. Only an arm
+  written twice, or behind one that takes every value, was. Take the arm
+  out, or move it up if it was meant to come first. A `_` at the end stays.
+- **A constraint is the type of no value.** `var x: cmp.Ordered;`, a field, a
+  parameter, a `List<Number>` and `v.(Number)` of an `interface Number {
+  ~int | ~f64; }` were taken for an interface that every value implements,
+  and so was `comparable`. Write a type parameter, `fn sum<T Number>(xs:
+  List<T>) T`, `any` where any value will do, or a union of the types meant,
+  `int | f64`.
+- **`{a}` with fewer values than the struct has fields** is an error, as
+  `T(a)` was: `val p: Point = {1};` left `y` to its default. Name what you
+  give, `{x: 1}`.
+- **An unnamed struct with a private field** is a type of the package that
+  writes it: `val p: struct { n: int } = shapes.make();` was refused by the
+  compiler's back end, or, held in an `any`, was in no arm for it. The error
+  now says so where it is written, and also of two unnamed structs with
+  other tags. Declare a `pub struct` in the one package, or make the fields
+  `pub`.
+- **An import that hides a declaration of the package** is an error at the
+  import: with `import std.text;` and a `fn text()`, the function could not
+  be named in that file. Write `import std.text as texts;`, or, of a name in
+  a `.{ }`, leave it out and write `text.split`.
+- **`1 << n` as a `T ~int | ~f64`** is an error, as it is as an `f64`: only
+  whole numbers are shifted, and `T` may be a type that has others. It
+  was compiled, whatever `T` was. Write `T(int(1) << n)`.
+- **`[1, xs...]`** is an error: in a list literal the dots come first,
+  `[1, ...xs]`. The editor's quick fix writes it.
+- **`matches(300 << n, w)`** of a `u8` `w` is an error, as `matches(w, 300
+  << n)` was: 300 is no `u8`. `matches(4, w)` and `matches(1 << n, w)`,
+  which were errors, compare two `u8`s.
+- **`fs.File`, `net.Conn` and `crypto/tls.Conn` are `io.Closer`s**: their
+  `close` gives a `Result<void, io.Error>`, where a `File`'s gave an
+  `fs.Error` and a `Conn`'s nothing. `f.close();` and `defer c.close();`
+  stand as they are. In a function that returns an `fs.Error`, `f.close()?`
+  is an error: write `f.close().mapErr(e => ...)?`. What implements
+  `tls.Transport` returns `Ok()` from its `close`. The `close` of an
+  `io.bufferedWriter` closes the file or connection under it, as it said
+  it did; closing a `File` again is `Closed`, and closes nothing else.
+- **`x?` or `return` between an element's tags**, `<Div>{x?}</Div>`, or in an
+  attribute that is followed as it changes, is an error, as in a component's
+  attribute, and so is a `defer`. The `x` was evaluated twice, and from an
+  element within a component's tags a `None` didn't return; a `defer` ran at
+  the end of the part, not of the function. Take the value before the
+  element, `val v = x?;`, and defer there.
+- **`Gloss_` names of the prelude and the library**, `Gloss_str(1)` or
+  `conn.Gloss_fd()`, are an error in a program. They are `pub` for the
+  compiler's sake, and never were part of the library: write
+  `fmt.sprint(1)`.
+- **`pub fn size` and `pub fn size_` beside a `struct Size`**, or anything
+  called `Size_` there, are an error: the two would be linked under one
+  name, and stopped the compiler. Name one of them otherwise.
+- **`fmt` prints an enum in a private field** as it prints one anywhere
+  else: `{None}` for a `struct S { a: ?int }`, where it was `{{[] 0 0}}`, the
+  slots that the enum is stored in. A test that compares such output changes.
+- **A type declared from `Result` has no zero value**, as `Result` has none:
+  with `type Parsed Result<int, string>`, a `var p: Parsed;` that is read
+  before it is assigned, a `Parsed` field that is left out and
+  `make(List<Parsed>, n)` are refused, where they gave `Ok(0)`. Give the
+  value: `var p = Parsed.Ok(0);`.
+- **`x?`, `x?.f` and `x ?? d` are for `Option` and `Result`**, and the types
+  declared from them. An enum of a program that has a `Some` and a `None`, or
+  an `Ok` and an `Err`, was taken for one; match on it, or use the
+  prelude's.
+- **The default values of a method `_` of an interface**, and of the methods
+  of an `interface _`, are checked as those of any other are: `interface I {
+  fn _(self, n: int = "x"); }` compiled.

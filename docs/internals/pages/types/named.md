@@ -21,6 +21,7 @@ A type with a name solves this, for a name can be known before what it means. Th
 | `tparams` | of a generic type: its parameters |
 | `targs` | of an instance: the arguments |
 | `origin` | of an instance: the generic type |
+| `core` | `Option` or `Result` for a type that is declared from the prelude's, as `type Found ?int` is. It is empty for all others. A package that was read keeps it [with the package](objects.md) |
 
 So there are three sorts of `Named`. `Node` has neither parameters nor an origin. `Pair` in `struct Pair<A, B>` has parameters. `Pair<int, string>` is an [[instance]]: it has arguments and an origin, and nothing else until somebody asks.
 

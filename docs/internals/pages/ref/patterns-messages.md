@@ -19,6 +19,10 @@ A type from a package `p` is written `p.Shape` where the pseudocode gives `t`, a
 | open enum within | `match on ‹1› needs an arm for ‹2›: ‹3› is @open, and may gain variants` |
 | after all | `this arm is never reached: the arm ‹1› before it matches every value` |
 | again | `this arm is never reached: an arm before it matches ‹1›` |
+| hidden by | `this arm is never reached: the arm ‹1› before it matches all that it does` |
+| hidden | `this arm is never reached: the arms before it match all that it does` |
+| hidden type | `this arm is never reached: the arm ‹1› before it matches every ‹2›` |
+| hidden types | `this arm is never reached: the arms before it match its types` |
 | no condition | `non-bool ‹1› (type ‹2›) used as an arm's guard` |
 | guard of a type | `an arm of match typeof(x) has no guard when x is an interface or of a type parameter: test the condition in the arm` |
 | any number | `match ‹1› needs a _ arm: ‹2› has any number of types` |
@@ -84,6 +88,8 @@ The pages on patterns use the words of [the pages on expressions](../operands/me
 | `unfilled(t)` | the type parameters of a generic type that has no arguments, and `[]` for all other types | [[2.4]] |
 | `origin(t)` | the declared type `t`, and for an instance the generic type. Aliases are looked through. `none` for a type without a declaration | [[2.4]] |
 | `filled(t, l)` | the instance of `t` with the type arguments that are written in the node `l` | [[2.4]] |
+| `mistakes()` | how many messages `error` has given so far, with those that `errorOnce` has kept to itself left out | |
+| `valueText(v)` | the value of a constant as a text: the same for equal values, so `1` for `1.0` and `0x1` | [[2.9]] |
 | `openIn(t)` | whether `t` is a declared type of another package than the one that is checked, and is `@open` there | [Attributes](attributes.md) |
 | `uncertain(t)` | whether `==` is not defined on `t`, or `t` has a type parameter in it that may stand for such a type | [[2.3]] |
 | `valueIn(p)` | the value of a literal pattern, with its sign, or `none` | [[2.9]] |

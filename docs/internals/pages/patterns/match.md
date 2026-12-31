@@ -3,7 +3,7 @@ tab: Checking a match
 chapter: 2.15
 place: 1
 need: Required.
-search: What the Gloss checker does with a match: the type of the value, the questions about all arms together, and for each arm the scope, the pattern, the type that a union has there and the guard. With match typeof, arms that nothing reaches, if val and for val.
+search: What the Gloss checker does with a match: the type of the value, the questions about all arms together, and for each arm the scope, the pattern, the type that a union has there and the guard. With match typeof, if val and for val.
 
 ```patterns-steps | The checker's way through the patterns of the match in `area`. On the left is a pattern, a dot for each step inwards, then the type of the value it stands against, and what came of it.
 match s { Circle(r) => {}, Rect(w, h) => {}, }
@@ -13,7 +13,7 @@ match s { Circle(r) => {}, Rect(w, h) => {}, }
 
 Then there is a question that no single arm can answer. The function returns an `f64`, whatever `s` is. If a third variant is added to `Shape`, no arm runs for it, and there is nothing to return. So the checker looks for a value that no arm takes, and refuses the match if it finds one.
 
-This chapter has both parts. This page goes through a match from the outside. [The next](names.md) says what a pattern means against a type, and [the third](values.md) what a constant does in it. [The fourth](search.md) has the search for a value without an arm, and how to test your own.
+This chapter has both parts. This page goes through a match from the outside. [The next](names.md) says what a pattern means against a type, and [the third](values.md) what a constant does in it. [The fourth](search.md) has the search for a value without an arm, and how to test your own. [The fifth](reached.md) turns the search round, to find the arms that no value gets to.
 
 What comes in is [the tree of the match](../exprs/match.md) and the scope around it. What goes out are the types of the new names, a note at each pattern that means a variant or a constant, and messages. The later stage that [[writes the tests => 3.5]] reads the notes and asks nothing again. The pseudocode is written like that of [the chapter on expressions](../operands/modes.md#how-to-read-the-pseudocode), and is run beside the compiler in the same way. Its messages stand there as names. Their texts, and all words that no page of the chapter defines, are on [a page for looking up](../ref/patterns-messages.md).
 
@@ -26,6 +26,16 @@ match(m):
     if insideTypeof(s) /= none:
         typeMatch(m, insideTypeof(s))
         return none
+    bad <- []
+    named <- none
+    if isUnion(t):
+        named <- []
+        for a in m.arms:
+            n <- mistakes()
+            append typesOf(a.pattern, t)
+                to named
+            if mistakes() > n:
+                append a to bad
     ps <- [a.pattern for a in m.arms
         if a.guard = none]
     w <- uncovered(t, ps)
@@ -40,11 +50,13 @@ match(m):
         else:
             error(m, "open enum within",
                 t, n, w.open)
-    unreached(t, m.arms)
     for a in m.arms:
-        arm(a, s, t)
+        if arm(a, s, t):
+            append a to bad
+    unreached(t, m.arms, named, bad)
 
 arm(a, s, t):
+    n <- mistakes()
     p <- a.pattern
     pattern(p, t)
     if isUnion(t):
@@ -52,8 +64,10 @@ arm(a, s, t):
         u <- memberOf(p, t)
         if u /= none and s is NameExpr:
             narrow(a, s.name, u)
+    wrong <- mistakes() > n
     if a.guard /= none:
         guard(a.guard)
+    return wrong
 
 isUnion(t):
     return under(t) is Union
@@ -73,51 +87,15 @@ guard(g):
 ```
 
 1. **The subject** is looked at with no expected type. It is a value that is kept, so a constant gets [its default type](../operands/modes.md#literals): in `match 1 { n => ... }` the name `n` is an `int`.
-2. **All arms together.** `uncovered` gives a value that no arm takes, or `none`. An arm with a guard is left out, for the guard may be false. `w.texts[0]` is the value, written as a pattern. Everything about it is on [the page about the search](search.md).
-3. **An enum that is `@open`** in another package may get more variants there. A match on it needs an arm for all others, even if today no value would come to it. If only this arm is missing, `w.open` is the enum, and the message says why.
-4. **Arms that nothing reaches** are reported next.
-5. **Each arm** gets a scope of its own, in the scope around the match. The names of its pattern are entered there, and its guard and its body see them. The next arm does not.
+2. **The types that arms name**, if `t` is a union, are found first: [`typesOf`](search.md) says which arms name none of its types.
+3. **All arms together.** `uncovered` gives a value that no arm takes, or `none`. An arm with a guard is left out, for the guard may be false. `w.texts[0]` is the value, written as a pattern. Everything about it is on [the page about the search](search.md).
+4. **An enum that is `@open`** in another package may get more variants there. A match on it needs an arm for all others, even if today no value would come to it. If only this arm is missing, `w.open` is the enum, and the message says why.
+5. **Each arm** gets a scope of its own, in the scope around the match. The names of its pattern are entered there, and its guard and its body see them. The next arm does not. `arm` answers whether its pattern has a mistake: `mistakes()` is how many messages there have been so far.
+6. **Arms that no value gets to** are reported at the end, when the constants in all arms are known. [A page of its own](reached.md) has `unreached`. It asks nothing of the arms with a mistake.
 
 `has(t, a)` asks whether the union `t` has the type `a` in it, where `none` stands for `nil`. The type of `s` can be a [[union => 2.1]]. Then an arm names one of its types, and `narrow` enters the name `s` again in the scope of the arm, as a variable of this type that [cannot be changed](../operands/changing.md#a-copy-that-a-test-has-made). [[2.16]] tells more about names whose type changes. It works for a name only: in `match p.x { int => ... }` the field `p.x` keeps its type.
 
 The body is a statement or a value, as [the parser has decided](../exprs/match.md#the-arms). A statement is looked at [[like any other => 2.13]]. If the match is a value, the types of its arms are joined to one, which is told in [[2.14]].
-
-## Arms that nothing reaches
-
-```pseudo | seen are the texts of the patterns so far. whole is the text of one that takes everything.
-unreached(t, arms):
-    whole <- none
-    seen <- []
-    for a in arms:
-        p <- a.pattern
-        if whole /= none:
-            error(p, "after all", whole)
-        else if code(p) in seen:
-            error(p, "again", code(p))
-        else if a.guard = none:
-            append code(p) to seen
-            if t /= basic(Invalid)
-                    and takesAll(p, t):
-                whole <- code(p)
-```
-
-An arm after `_` never runs, and neither does a second `Circle(r)`. Both are errors, since whoever wrote them expected something else. Two patterns are compared by their text, with the spaces and comments inside them. An arm with a guard hides nothing, but it can itself be hidden.
-
-This is no search for all arms that are never reached. The language promises an error only "where the compiler sees it", and these pass without one:
-
-{{check patterns-says}}
-| In `ask` | What the checker says |
-| --- | --- |
-| `match n { _ => {}, 1 => {}, 2 => {} }` | `this arm is never reached: the arm _ before it matches every value` `this arm is never reached: the arm _ before it matches every value` |
-| `match n { 1 => {}, 1 => {}, _ => {} }` | `this arm is never reached: an arm before it matches 1` |
-| `match n { 1 if yes => {}, 1 => {}, 1 => {}, _ => {} }` | `this arm is never reached: an arm before it matches 1` |
-| `match n { 1 => {}, 0x1 => {}, _ => {} }` | accepted |
-| `match n { 1 \| 2 => {}, 1 => {}, _ => {} }` | accepted |
-| `match yes { true => {}, false => {}, _ => {} }` | accepted |
-| `match best { Some(k) => {}, Some(1) => {}, None => {} }` | accepted |
-| `match both { (a, b) => {}, (true, _) => {} }` | accepted |
-
-The search of [the fourth page](search.md) could find them all: an arm is reached if there is a value that it takes and no arm before it. Today's programs would then be refused where a careful author has added a `_` for a case that cannot happen.
 
 ## A match on the type
 
@@ -129,7 +107,10 @@ typeMatch(m, x):
     ms <- typesIn(m, x, t)
     got <- []
     null <- false
+    named <- []
+    bad <- []
     for a in m.arms:
+        n <- mistakes()
         p <- a.pattern
         ts <- []
         for q in alternatives([p]):
@@ -142,6 +123,9 @@ typeMatch(m, x):
         if len(ts) = 1 and ts[0] /= none:
             if x is NameExpr:
                 narrow(a, x.name, ts[0])
+        append ts to named
+        if mistakes() > n:
+            append a to bad
         if a.guard = none:
             got <- got + [u for u in ts
                 if u /= none]
@@ -153,6 +137,7 @@ typeMatch(m, x):
                     is not Union):
                 error(a.guard,
                     "guard of a type")
+    unreached(t, m.arms, named, bad)
     if any(a.pattern is WildcardPat
             and a.guard = none
             for a in m.arms):
@@ -311,7 +296,8 @@ The procedures call each other across the pages. In this order each step can be 
 | --- | --- | --- |
 | 1 | `variantOf`, `enumOf`, `constantOf`, `takesAll` | [names](names.md), [constants](values.md), [the search](search.md) |
 | 2 | `pattern` with `single`, `variantIn`, `parts`, `tupleIn`, `listIn`, `literalIn`, for values that are no union | [names](names.md), [constants](values.md) |
-| 3 | `match`, `arm` and `unreached`, with an `uncovered` that finds nothing | this page |
+| 3 | `match` and `arm`, with an `uncovered` and an `unreached` that find nothing | this page |
 | 4 | `uncovered` with `unmatched` and what it calls | [the search](search.md) |
 | 5 | `written`, `builtIn`, `memberOf`, `inUnion`, `untaken` | this page, [names](names.md), [the search](search.md) |
 | 6 | `typeMatch`, `tested` | this page |
+| 7 | `unreached` and what it calls | [arms that no value gets to](reached.md) |

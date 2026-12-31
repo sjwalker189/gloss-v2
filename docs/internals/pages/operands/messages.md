@@ -72,7 +72,7 @@ If a message has a line break in it after that, each run of white space in the w
 | is without a union | `is tests which type a union holds, and ‹1› has type ‹2›: for an interface value, write match typeof(v) { T => ... }` |
 | no nil in it | `nil is not one of the union's types` |
 | not in it | `‹1› is not one of the union's types` |
-| no Option for ?. | `cannot use ?. on ‹1› (‹2›): not an Option` |
+| no Option for ?. | `cannot use ?. on ‹1› (‹2›): not an Option‹3›` |
 | no element | `‹1› has no element ‹2›` |
 | private field | `‹1› is a private field of ‹2›` |
 | private method | `‹1› is a private method of ‹2›` |
@@ -94,12 +94,12 @@ If a message has a line break in it after that, each run of white space in the w
 | element after ?. | `?. reaches a field or a method, and ‹1› is an element of a tuple: write .map(v => v.‹1›)` |
 | added method after ?. | `?. reaches a field, or a method ‹1› declares, and ‹2› is a method added to it: write .map(v => v.‹2›(...))` |
 | method after ?. | `?. calls a method or reads a field, and ‹1› is a method that isn't called: write ?.‹1›(...), or .map(v => v.‹1›)` |
-| nothing to try | `? needs an Option, a Result, an error or a tuple ending in an error, not ‹1›` |
+| nothing to try | `? needs an Option, a Result, an error or a tuple ending in an error, not ‹1›‹2›` |
 | try without a result | `? returns the failure from the function, and this function returns nothing: match on the value, or give it a default with ??` |
 | try an Option | `? of an Option returns None from the function, which returns ‹1›, not an Option: match on the value, or give it a default with ??` |
 | try a Result | `? returns the ‹1› from the function, which returns ‹2›: it must return a Result or an error` |
 | another failure | `? would return this ‹1› from the function, which returns ‹2›: its failure is a ‹3›` |
-| no Option for ?? | `cannot use ?? on ‹1› (‹2›): not an Option` |
+| no Option for ?? | `cannot use ?? on ‹1› (‹2›): not an Option‹3›` |
 | no default | `cannot use ‹1› (‹2›) as the default of ‹3› (‹4›): want ‹5› or ‹6›` |
 | type in brackets | `Gloss writes type arguments in <>` |
 | no value for a key | `‹1›: ‹2›, so a missing key has no value; use ‹3›.get(‹4›), an Option` |
@@ -138,6 +138,7 @@ If a message has a line break in it after that, each run of white space in the w
 | no zero elsewhere | `‹1›, so it has no zero value here` |
 | missing closed field | `missing field ‹1›: ‹2›, so it has no zero value here` |
 | field without a name | `‹1› names no field: a struct value's fields are all named (name: value) or all in the struct's order` |
+| too few fields | `a struct value without names gives all fields in order: ‹1› has ‹2›, and this gives ‹3›; name the ones given, {‹4›: ...}` |
 | too many fields | `too many values in struct value: ‹1› has ‹2›` |
 | field not ours | `‹1› is a private field of ‹2›: only package ‹3› can set it` |
 | spread no struct | `cannot spread ‹1› (‹2›) in ‹3›: it isn't a struct` |
@@ -233,6 +234,7 @@ The second has those that other chapters teach:
 | `lookup(t, n)`, `findMethod(t, n)` | a `Field` with `field` and `pointer`, a `Method` with `method` and `pointer`, or `none` | [[2.5]] |
 | `fieldNamed(s, n)` | the field `n` of the struct `s`, or `none`; in another spelling if there is none with this one | [[2.5]] |
 | `isOption(t)`, `isResult(t)`, `iterated(t)` | whether `t` is the prelude's `Option`, its `Result`; the `T` of its `Iterator<T>`, or `none` | [[2.3]] |
+| `preludeKind(t)` | `"Option"` or `"Result"` for these two and for a type that is declared from one, `type Found ?int`, or `none` | [[2.4]] |
 | `optionOf(t)`, `optionPointer(t)` | `Option<t>`; the `*T` of a `?*T`, or `none` | [[2.4]], [[2.3]] |
 | `carrier(t)` | the prelude's type with the methods of `t`, for a pointer to a list or a map a pointer to it, or `none`. A package of the [[base layer]] has a smaller prelude, with `Option` and `Result` only, so there it is always `none` | [[2.2]] |
 | `void`, `errorType` | the type without a value; the interface `error` | [[2.1]] |
