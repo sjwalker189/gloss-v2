@@ -414,7 +414,9 @@ in a package that declares them, without a warning.
 
 The toolchain's own packages that were translated from Go, and the
 runtime's, keep Go's names and find them by either case of the first
-letter. No other package does.
+letter. No other package does. What those packages have for each other and
+for the compiler has names that start with `Gloss_`, `pub` or not: no
+program can use one.
 
 For a `pub` constant or package variable the convention is a rule: it
 starts with an upper-case letter (`math.Pi`), and one declared

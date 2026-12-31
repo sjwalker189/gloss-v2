@@ -1269,3 +1269,7 @@ is refused.
   element within a component's tags a `None` didn't return; a `defer` ran at
   the end of the part, not of the function. Take the value before the
   element, `val v = x?;`, and defer there.
+- **`Gloss_` names of the prelude and the library**, `Gloss_str(1)` or
+  `conn.Gloss_fd()`, are an error in a program. They are `pub` for the
+  compiler's sake, and never were part of the library: write
+  `fmt.sprint(1)`.
