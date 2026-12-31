@@ -119,7 +119,7 @@ together(x, y, o):
 ```pseudo | The type t, if the untyped operand c can stand beside a value of it. left and right are for the message.
 taken(c, t, o, left, right):
     if not (wholeFraction(c)
-            and kindIn(t, integers())):
+            and mayBeWhole(t)):
         why <- assignable(c.type, t)
         if why /= ok:
             error(o, "mismatch, why",
@@ -129,7 +129,7 @@ taken(c, t, o, left, right):
     return basic(Invalid)
 ```
 
-`assignable` answers `ok` or a reason: [[2.3]]. It says no to every untyped fraction beside an `int`, and `wholeFraction` lets `n + 2.0` pass all the same. `identical` is true for one type only. `later` is the later one of int, rune and float, for two untyped numbers.
+`assignable` answers `ok` or a reason: [[2.3]]. It says no to every untyped fraction beside an `int`, and `wholeFraction` lets `n + 2.0` pass all the same, and `num + 2.0` for a type parameter that may be a whole number. `identical` is true for one type only. `later` is the later one of int, rune and float, for two untyped numbers.
 
 Of two different types one may take the other as its value. That is for comparisons: `thing == n` asks whether there is an `int` 3 in the `any`, and `either == n` the same of a union. The result is the wider type, and arithmetic refuses it a moment later. Two unions are kept apart, though one may hold all types of the other. Nothing in the language compares what each of them holds.
 
@@ -141,6 +141,8 @@ Of two different types one may take the other as its value. That is for comparis
 | `_ = d * 2;` | accepted |
 | `_ = n + 1.5;` | `mismatched types int and untyped float: cannot use untyped float constant as int value` |
 | `_ = n + 2.0;` | accepted |
+| `_ = num == 2.0;` | accepted |
+| `_ = num == 2.5;` | `mismatched types N and untyped float: cannot use untyped float constant as N value` |
 | `_ = b + 300;` | `mismatched types untyped int and u8: 300 overflows u8` |
 | `_ = b & ^7;` | `mismatched types untyped int and u8: -8 overflows u8 (to clear bits, write &^ 7)` |
 | `_ = true == 'a';` | `mismatched types untyped bool and untyped rune` |
@@ -269,6 +271,11 @@ wholeFraction(x):
     return x.const /= none
         and x.type = basic(UntypedFloat)
         and whole(x.const)
+
+mayBeWhole(t):
+    return kindIn(t, numbers())
+        and any(b.kind in integers()
+            for b in basicsOf(t))
 ```
 
 ## Arithmetic

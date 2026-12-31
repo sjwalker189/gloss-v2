@@ -51,6 +51,10 @@ impl Checker {
 				delete(f.scope.elems, n);
 			}
 		}
+		for f in self.files {
+			self.hidingImports(f);
+		}
+		self.markedClashes();
 		// Types first, then what refers to them; aliases before the rest,
 		// as whoever names one wants what it stands for.
 		for name in self.pkg.scope.names() {
@@ -369,6 +373,30 @@ impl Checker {
 		return wild.filter(n => wildFrom.get(n).isSome()).collect();
 	}
 
+	// hidingImports reports the imports of f that bind a name the package
+	// declares, in f or another of its files: in f nothing could name the
+	// declaration, and a reader of either would take the one for the other.
+	fn hidingImports(&self, f: *File) {
+		self.file = Some(f);
+		for d in f.root.imports() {
+			if !d.isDotted() {
+				continue; // (an error itself, or a foreign library's)
+			}
+			val name = d.dottedName();
+			val shown = strings.join(d.segments().map(t => t.text()).collect().slice(), ".");
+			if self.pkg.scope.elems.get(name).isSome() && f.scope.elems.get(name).isSome() {
+				if val Some(at) = d.alias() ?? d.pathToken() {
+					self.errorTok(at, `${name} is the name of a declaration of this package, which the import hides: write import ${shown} as another name`);
+				}
+			}
+			for n in d.names() {
+				if self.pkg.scope.elems.get(n.text()).isSome() && f.scope.elems.get(n.text()).isSome() {
+					self.errorTok(n, `${n.text()} is the name of a declaration of this package, which the import hides: leave it out here, and write ${name}.${n.text()}`);
+				}
+			}
+		}
+	}
+
 	// hidesPackage warns of a local that hides a package a dotted import
 	// of the current file binds.
 	fn hidesPackage(&self, n: cst.SyntaxToken) {
@@ -624,6 +652,31 @@ impl Checker {
 		self.errorTok(tok, `${o.objName()} and ${other.objName()} differ only in the case of the first letter, and ${lower.objName()} is pub: name one of them otherwise (other declaration at ${fs.base(at.file)}:${at.line}:${at.col})`);
 	}
 
+	// markedClashes reports what has the name that a pub function named as a
+	// type but for case is linked under: beside struct Size, pub fn size is
+	// Size_, and so is pub fn size_, or anything called Size_.
+	fn markedClashes(&self) {
+		if goNamedPkg(self.pkg.path) {
+			return;
+		}
+		val named = self.pkg.scope.elems;
+		for name in self.pkg.scope.names() {
+			if name[0] < 'a' || 'z' < name[0] || !named.get(name).map(pubFunction).unwrap(false) {
+				continue;
+			}
+			val upper = types.flipCase(name);
+			if !named.get(upper).map(isTypeName).unwrap(false) {
+				continue;
+			}
+			val linked = upper + "_";
+			if val Some(other) = named.get(linked) ?? named.get(name + "_").filter(pubFunction) {
+				val at = named.get(name).expect("the function").objPos();
+				val msg = `${other.objName()} and ${name} would be linked under one name, ${linked}: beside the type ${upper}, pub fn ${name} has that one (declared at ${fs.base(at.file)}:${at.line}:${at.col}): name one of them otherwise`;
+				self.diags.push(Diagnostic(pos: other.objPos(), msg: msg, warning: false));
+			}
+		}
+	}
+
 	fn newObject(&self, name: string, pos: types.Pos, info: DeclInfo) types.Object {
 		match info {
 			.FnInfo(_, d) => {
@@ -797,6 +850,9 @@ impl Checker {
 				}
 				a.tparams.sortBy((x, y) => x.index - y.index);
 				self.aliasesOpen[a] = AliasState.InText;
+				if val Some(t) = d.typ() {
+					self.asConstraint(t);
+				}
 				a.rhs = self.typeOrInvalid(d.typ(), sc);
 				val state = self.aliasesOpen.get(a);
 				delete(self.aliasesOpen, a);
@@ -822,6 +878,8 @@ impl Checker {
 			self.resolveTypeObj(tn, b);
 			if val StructInfo(_, d) = b {
 				self.blankStructs.push((f, d, tn));
+			} else if val InterfaceInfo(_, d) = b {
+				self.blankIfaces.push((f, d, tn));
 			}
 		}
 	}
@@ -841,6 +899,7 @@ impl Checker {
 					left[tn] = rhs;
 				} else if val n, ok = tn.objType().(*types.Named); ok {
 					n.under = Some(madeOf(rhs));
+					n.core = types.coreOf(rhs);
 				}
 			}
 			if len(left) == len(self.definedLate) {
@@ -1027,6 +1086,8 @@ impl Checker {
 				for b in blanks {
 					if b.0.body().isSome() {
 						self.ifaceBody(named, b.1, b.0, b.2, sc);
+					} else {
+						self.blankSigs[self.keyOf(b.0.syntax())] = b.2;
 					}
 				}
 			},
@@ -1036,6 +1097,9 @@ impl Checker {
 					return; // (needType's)
 				}
 				val named = tn.objType().(*types.Named);
+				if val Some(t) = d.typ() {
+					self.asConstraint(t);
+				}
 				val rhs = self.typeOrInvalid(d.typ(), sc);
 				// type KindError NumErrorKind: what NumErrorKind is made of
 				// first, whatever the order of their names.
@@ -1049,6 +1113,7 @@ impl Checker {
 						self.definedLate[tn] = rhs;
 					} else {
 						named.under = Some(madeOf(rhs));
+						named.core = types.coreOf(rhs);
 					}
 				} else {
 					named.under = Some(madeOf(rhs));
@@ -1149,6 +1214,7 @@ impl Checker {
 		var nextConst: ?types.Type = None;
 		for var i = len(params) - 1; i >= 0; i-- {
 			if val Some(c) = params[i].constraint() {
+				self.asConstraint(c);
 				next = self.typeOf(c, sc);
 				// <T T>, <T U, U T>: a constraint says which types a
 				// parameter may be, and a parameter is none yet. (Its
@@ -2239,6 +2305,7 @@ impl Checker {
 	// lower case (math.pi). Export data finds a name either way; Gloss
 	// code writes it one way.
 	fn spelledAsDeclared(&self, t: cst.SyntaxToken, p: *types.Package, o: types.Object) {
+		self.ownNameUse(t, p);
 		val msg = self.misspelled(t.text(), p, o);
 		if msg != "" {
 			self.errorTok(t, msg);
@@ -2683,4 +2750,19 @@ fn madeOf(rhs: types.Type) types.Type {
 		return &types.Enum(variants: e.variants);
 	}
 	return u;
+}
+
+// pubFunction reports whether o is a pub function, or a pub name of several.
+fn pubFunction(o: types.Object) bool {
+	return o.isPub() && match typeof(o) {
+		*types.Func | *types.OverloadSet => true,
+		_ => false,
+	};
+}
+
+fn isTypeName(o: types.Object) bool {
+	return match typeof(o) {
+		*types.TypeName => true,
+		_ => false,
+	};
 }

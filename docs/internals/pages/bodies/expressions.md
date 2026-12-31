@@ -142,7 +142,8 @@ convertIn(b, e, t, implicit):
         return zero(to, e.pos)
     if implicit and from = to:
         return expr(b, e)
-    if to.under is Union and from /= to:
+    if to.under is Union
+            and from.under /= to.under:
         return unionValue(b, e, from, to)
     p <- to.option
     if p /= none and pointsRaw(from):
@@ -171,7 +172,7 @@ These are the questions of `convertIn`, in order:
 1. An untyped constant is written with the type of the place. `1` for an `f64` is an `f64`, and nothing has to be converted.
 2. `nil` for a place is the zero value of the place's type.
 3. A value of the right type is written as it is.
-4. A union gets [a struct with a tag](#a-union).
+4. A union gets [a struct with a tag](#a-union). With `type Id int | string;` an `Id(u)` of such a union `u` has that struct already, and is an `exprConvert`.
 5. A `?*T` from a `*T` is the variant `Some`, which has the pointer as its only field, and is [[a single pointer in memory => 3.2]].
 6. All else is an `exprConvert`: numbers, strings and lists, and a value for an interface. For the last the reader finds the type's descriptor or its [[interface table]].
 
@@ -801,7 +802,7 @@ A name before the colon is a field in a struct. In a map whose keys are strings 
 | Program | The body of `f` |
 | --- | --- |
 | `fn f(xs: List<int>) List<int> { return [1, ...xs, 2, 3]; }` | `return append(append(List<int>{1}, ...xs), 2, 3);` |
-| `fn f(b: int) Point { return {b}; }` | `return Point{0: b, 1: 2};` |
+| `fn f(b: int) Point { return {x: b}; }` | `return Point{0: b, 1: 2};` |
 | `fn f(x: int, y: int) Point { return {y, x}; }` | `return Point{y, x};` |
 | `fn f(n: int) Map<int, bool> { return {n: true}; }` | `return Map<int, bool>{n: true};` |
 | `fn f(n: int) Map<string, bool> { return {n: true}; }` | `return Map<string, bool>{"n": true};` |

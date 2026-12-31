@@ -14,7 +14,6 @@ The pages on [calls](../callsch/calls.md) and on [inference](../callsch/inferenc
 | --- | --- |
 | opaque called | `‹1›, so it can't be called here: a for loop runs it` |
 | package called | `‹1› is an imported package here, and not a function` |
-| package called, hiding | `‹1› is an imported package here, and not a function: the import hides this package's own ‹1› in this file (give the package another name with as)` |
 | not a function | `cannot call ‹1›: not a function` |
 | perhaps none | `cannot call ‹1›: ‹2› may be None; take the function out first (if val Some(f) = ‹2› { ... })` |
 | foreign, no import | `calling foreign function ‹1› needs import std.unsafe and an unsafe { } block` |
@@ -127,6 +126,7 @@ And these other chapters teach:
 | Word | What it gives | Where |
 | --- | --- | --- |
 | `apply(s, t)` | the type `t` with the arguments of the substitution `s` for its parameters | [[2.4]] |
+| `sameButTags(a, b)` | `identical`, with other tags at the fields of a struct | [[2.3]] |
 | `satisfies(t, c)` | `ok`, or why the constraint `c` does not allow `t` | [[2.5]] |
 | `withoutDefaults(s)` | the signature with `hasDefault` false for each parameter | [the page on calls](../callsch/calls.md#a-function-in-a-variable) |
 | `defaulted(e, t)` | whether the type that is called in `e` is declared with a default value or variant | [[2.7]] |
