@@ -78,20 +78,33 @@ placeOf(x):
     return v
 
 noPlace(n):
-    while n.op = DOT: n <- n.x
+    e <- inEmpty(n)
+    if e: pastEnd(e)
+    return new(Addr, ptr(n.typ), [sb], 0,
+        "runtime.zerobase")
+
+inEmpty(n):
+    e <- none
+    while n.op = DOT or n.op = INDEX
+            and n.x.typ.kind = ARRAY:
+        if n.op = INDEX
+                and n.x.typ.len = 0:
+            e <- n
+        n <- n.x
+    return e
+
+pastEnd(n):
     expr(n.x)
     i <- expr(n.index)
     l <- number(int, n.x.typ.len)
     inBounds(i, l, 0, n.bounded)
-    return new(Addr, ptr(n.typ), [sb], 0,
-        "runtime.zerobase")
 ```
 
 A variable of the frame gets a new `LocalAddr` for each use, with the memory of this moment as an argument. That keeps the address behind the `VarDef` that begins its life. Globals and parameters live as long as the function runs, so their addresses stand in the entry.
 
 `noPlace` is for one odd case. An array without elements is [a value](state.md#which-variables-are-values), so its elements have no place, however large they are. Yet a program may say `a[i]`. Such code always panics, and the check that does it is all that counts. The address behind it is never used.
 
-For a part of such an element, as in `a[i].f` with a large `f`, the compiler forgets the check, and the program reads zeros. The steps above are right, and [the check of this site](state.md#the-steps-are-a-program) takes out the `while` to compare.
+`inEmpty` finds the index to check. The node may be a part of such an element, as in `a[i].f` or `a[i][j]`, and then the check belongs to `a[i]` further in. Without the search the program would read zeros and go on. If several arrays on the way are empty, the innermost is taken, since its index is checked first. [Storing](stores.md) needs the same search.
 
 ## Nil
 

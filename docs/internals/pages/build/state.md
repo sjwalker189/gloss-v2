@@ -13,7 +13,7 @@ Two questions come up at every step. Where is a variable now: in a value, or in 
 
 ## The steps are a program
 
-The pseudocode of the two chapters is complete. The check of this site reads it from the pages, runs it on the trees of some 500 functions for each of two machines, and compares every value with the compiler's. Each step is taken by one of them at least. In one place the compiler is wrong, and [the page says so](places.md). So the pseudocode has a fixed notation:
+The pseudocode of the two chapters is complete. The check of this site reads it from the pages, runs it on the trees of some 500 functions for each of two machines, and compares every value with the compiler's. Each step is taken by one of them at least. So the pseudocode has a fixed notation:
 
 - `x <- e` sets a variable, a field or an entry of a table, and `a, b <- b, a` sets two at once. A line that begins further to the right than it should, or with `and`, `or`, `+` or `<-`, continues the line above.
 - `=` compares, and `/=` is unequal. Two nodes, names, types, blocks or values are equal if they are the same one; numbers, texts and lists if their content is. `x in l` asks with this `=`, of a list or of the keys of a table.
@@ -80,7 +80,7 @@ The steps of a page use some of other pages. `build`, where all begins, is on [S
 | [Start and end](start.md) | `begin`, `exit`, `offset`, `setHome` |
 | [Statements and blocks](flow.md) | `branch`, `goto`, `stmts`, `word` |
 | [Building expressions](exprs.md) | `expr`, `load`, `opFor` |
-| [Places and checks](places.md) | `addr`, `element`, `inBounds`, `nilCheck`, `placeOf`, `pointer`, `slicing` |
+| [Places and checks](places.md) | `addr`, `element`, `inBounds`, `inEmpty`, `nilCheck`, `pastEnd`, `placeOf`, `pointer`, `slicing` |
 | [Converting numbers](convert.md) | `convert` |
 | [Building stores](stores.md) | `assign`, `assignment`, `clear`, `copyTo`, `hush`, `move`, `put`, `shares`, `store` |
 | [New objects](heap.md) | `flush`, `newObject`, `roundUp`, `toHeap`, `typeWord` |

@@ -54,6 +54,12 @@ assign(x, v, skip):
         x.op = NAME and x.temp)
 
 assignPart(x, v):
+    e <- inEmpty(x)
+    if e:
+        pushLine(e.pos)
+        pastEnd(e)
+        popLine()
+        return
     if x.op = NAME:
         vars[x] <- v
         note(x, v)
@@ -75,15 +81,10 @@ assignPart(x, v):
         return
     pushLine(x.pos)
     i <- expr(x.index)
-    if t.len = 0:
-        expr(x.x)
-        z <- number(int, 0)
-        inBounds(z, z, 0, false)
-    else if t.size = 0:
+    if t.size = 0:
         expr(x.x)
         inBounds(i, number(int, t.len), 0,
             false)
-    else if t.len /= 1: expr(x.x)
     else:
         inBounds(i, number(int, 1), 0,
             false)
@@ -92,7 +93,7 @@ assignPart(x, v):
     popLine()
 ```
 
-An array without elements gets the constant 0 as its index, whatever the program says: the panic then names 0. The compiler does so too.
+An element of an array without elements, or a part of one, has [no place](places.md). The check of its index fails, and nothing is stored. That test comes first, for the element may be too large for a value: then v is `none`, or the address to copy from.
 
 In `p.x = 1` the struct is no place, so it is rebuilt: a new value for p with one field changed and the others taken from the old one. This goes on outwards, for p may be a field itself. After the first cleaning only the parts are left that somebody reads.
 
@@ -101,6 +102,9 @@ In `p.x = 1` the struct is no place, so it is rebuilt: a new value for p with on
 ```pseudo
 copyTo(x, p, over):
     if x.op = NAME and x.blank: return
+    if isValue(x):
+        assignPart(x, p)
+        return
     redefine(x)
     q <- addr(x)
     if not p: clear(x.typ, q)
