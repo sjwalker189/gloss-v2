@@ -210,38 +210,46 @@ This test needs no expected output: compile every program that you have twice, a
 
 ## Which pass
 
-One pass can be turned off by its name, and several by a regular expression. So the optional passes are cut into halves. If the program is right without the first half, the fault is in there. Six tries are enough for all of them:
+One pass can be turned off by its name, and several by a regular expression. So the optional passes are cut into halves. If the program is right without the first half, the fault is in there. If it is one pass, at most eleven tries find it among the thirty:
 
 ```file ssatests/which.sh
 #!/bin/sh
-# which.sh FUNC: a pass without which the program is right. FUNC is any
-# function of the program
+# which.sh FUNC: the passes that have to be off to make the program
+# right. FUNC is any function of the program
 passes() {
 	GLOSS_SSAFUNC=$1+ ./glossc -p main -importcfg importcfg \
 		-o all.o $2 ssatests/shapes.gl |
 		sed -n 's/^  pass \(.*\) begin$/\1/p' | tr ' ' _
 }
-good() { # without the passes that are in the file $1
-	./ssatests/try.sh "-d=ssa/~^($(paste -s -d '|' "$1"))\$/off"
+good() { # with these passes off
+	./ssatests/try.sh "-d=ssa/~^($(echo $* | tr ' ' '|'))\$/off"
 }
-passes "$1" -N >required
-passes "$1" | grep -vxFf required >left
-good left || { echo "it is wrong without them all, too"; exit 1; }
-while [ "$(wc -l <left)" -gt 1 ]; do
-	n=$(($(wc -l <left) / 2))
-	head -n $n left >one
-	tail -n +$((n + 1)) left >two
-	if good one; then
-		mv one left
-	elif good two; then
-		mv two left
-	else
-		echo "it takes one of each:"
-		cat one; echo --; cat two
-		exit 1
+search() ( # among those of $1, while those of $2 are off as well
+	off=$2
+	set -- $1
+	if [ $# = 1 ]; then
+		echo "$1"
+		exit
 	fi
-done
-cat left
+	n=$(($# / 2)) one= two=
+	for p; do
+		if [ $n -gt 0 ]; then one="$one $p"; else two="$two $p"; fi
+		n=$((n - 1))
+	done
+	if good $one $off; then
+		search "$one" "$off"
+	elif good $two $off; then
+		search "$two" "$off"
+	else
+		found=$(search "$one" "$two $off")
+		echo "$found"
+		search "$two" "$found $off"
+	fi
+)
+passes "$1" -N >required
+optional=$(passes "$1" | grep -vxFf required)
+good $optional || { echo "it is wrong without them all, too"; exit 1; }
+search "$optional" ""
 ```
 
 ```run slow
@@ -256,7 +264,7 @@ The names of the passes come from a dump, once with `-N` and once without. What 
 
 The pass that is found is the one *without which* the program is right. It need not be the one with the fault. It may only bring about a form that a later pass cannot deal with. The dumps will tell.
 
-If neither half is enough, there are two faults, or two passes that can each do the same wrong thing. Then keep one half off and search the other.
+If neither half is enough, two passes can each do the wrong thing. This happens easily, for some passes are in the list twice: `generic cse` and `lowered cse` are the same steps. Then `search` keeps one half off and looks through the other, and after that the other way round. It prints all that have to be off together.
 
 ## Which function
 
