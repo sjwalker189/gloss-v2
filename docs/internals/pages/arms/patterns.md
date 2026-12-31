@@ -252,6 +252,16 @@ slot(x, atom, pos):
 
 The slot is read wherever the path is written, whether or not the tag is right. So the tests are in this order: `&&` asks the tag, and only then reads what it stands for.
 
+`?` reads what is in a `Result` or an `Option` with `payload`, which takes the slot as it is: there no slot is shared by two types. An enum of your own with the variants `Ok` and `Err` may have such a slot, so `x?` goes this way as well.
+
+```arms-change hoisting | In `partOf` of Hoisting.
+-     f <- t.under.variants[i].fields[0]
+-     return Typed(type: f.type,
+-         x: payload(t, i, 0, x, pos))
++     return payloadPart(
++         Typed(type: t, x: x), i, 0, pos)
+```
+
 ### The type of the tag
 
 A tag is one byte as long as 256 numbers are enough. An enum with 257 variants has a tag of four bytes, and then the constants must have that type too. The pages of 3.5 wrote `u8` for all. These lines put it right, there and here.

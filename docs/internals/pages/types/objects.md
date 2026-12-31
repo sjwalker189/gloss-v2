@@ -16,7 +16,7 @@ What a name stands for is an **[[object]]**. This page is about the records for 
 {{check types-records compiler/lib/types/objects.gl,compiler/lib/types/subst.gl objName}}
 | Object | Its fields | What it is |
 | --- | --- | --- |
-| `Var` | `name: string`, `typ: Type`, `pkg: ?*Package`, `pos: Pos`, `pub_: bool`, `isField: bool`, `isVal: bool`, `fixed: bool`, `embedded: bool`, `hasDefault: bool`, `zeroDefault: bool`, `defaultOf: string`, `defaultPkg: ?*Package`, `defaultValue: ?constant.Value`, `foundBy: ?*Var`, `tag: string` | a variable, a parameter, a result, a field of a struct or of a variant, and `self` |
+| `Var` | `name: string`, `typ: Type`, `pkg: ?*Package`, `pos: Pos`, `pub_: bool`, `isField: bool`, `isVal: bool`, `copyOf: ?*Var`, `fixed: bool`, `embedded: bool`, `hasDefault: bool`, `zeroDefault: bool`, `defaultOf: string`, `defaultPkg: ?*Package`, `defaultValue: ?constant.Value`, `foundBy: ?*Var`, `tag: string` | a variable, a parameter, a result, a field of a struct or of a variant, and `self` |
 | `Const` | `name: string`, `typ: Type`, `pkg: ?*Package`, `pos: Pos`, `value: constant.Value`, `pub_: bool` | a constant whose value the compiler knows |
 | `Func` | `name: string`, `sig: *Signature`, `pkg: ?*Package`, `pos: Pos`, `pub_: bool`, `mut_: bool`, `goName: string` | a function or a method |
 | `OverloadSet` | `name: string`, `funcs: List<*Func>`, `pkg: ?*Package`, `pos: Pos`, `pub_: bool` | several functions with one name, `fn area = { areaOfCircle, areaOfRect }` |
@@ -32,6 +32,7 @@ The fields that need a word:
 | --- | --- |
 | `pkg` | the package that declares the object. Nothing for what the language declares |
 | `isVal` | declared with `val`, or by a pattern: it cannot be assigned to. A parameter cannot either, but has no mark. The checker keeps a set of them |
+| `copyOf` | for the variable that stands for `x` where a test has shown which member `x` holds, as in `if x is int { … }`: the variable `x`. It is [a copy, and nothing may be written to it](../operands/changing.md#a-copy-that-a-test-has-made) |
 | `fixed` | a constant of a package whose value is worked out when the program starts, such as `const NotFound = errors.new("not found")`. To the rest of the compiler it is a variable that nobody may change |
 | `embedded` | a field without a name, which only packages translated from Go have. Its name is that of its type |
 | `hasDefault` | a parameter or a field with a default value, so that a call or a construction may leave it out |
