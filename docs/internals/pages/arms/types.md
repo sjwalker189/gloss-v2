@@ -217,11 +217,12 @@ needsCopy(n):
             for x in n.narrows)
 
 readsLate(n, e, vs, ch):
-    if n is NameExpr:
-        return n.object in vs
+    if n is NameExpr or Arg
+            and n.object in vs
             and n.object.name
                 = e.object.name
-                    and changed(e, ch)
+            and changed(e, ch):
+        return true
     if any(usesOne(f, vs)
             for f in apart(n)):
         return true
@@ -235,13 +236,14 @@ readsLate(n, e, vs, ch):
     return false
 
 usesOne(n, vs):
-    if n is NameExpr:
-        return n.object in vs
+    if n is NameExpr or Arg
+            and n.object in vs:
+        return true
     return any(usesOne(c, vs)
         for c in n.children)
 ```
 
-`readsLate` goes through the right side in the order in which it runs. `ch` collects what has been changed on the way, as in the [order of evaluation](../bodies/hoisting.md#what-can-change-what). At a use of the name it asks whether the *old* variable, the one that was tested, may be another by now.
+`readsLate` goes through the right side in the order in which it runs. `ch` collects what has been changed on the way, as in the [order of evaluation](../bodies/hoisting.md#what-can-change-what). At a use of the name, and an argument `:x` is one, it asks whether the *old* variable, the one that was tested, may be another by now.
 
 A function inside is a second reason. It runs at a time that nobody knows, and it can capture only a variable. Such a function also counts as something that may change anything, although making it changes nothing. That gives a copy too many now and then, and the compiler does it so.
 
@@ -304,7 +306,4 @@ These pages say what is right. Gloss's own compiler does otherwise in some progr
 {{check arms-faults}}
 | Mistake of the compiler | Program | What happens |
 | --- | --- | --- |
-| && has no copy for a name that a function in its right side reads | `x is int && call(() => x > 3)` | an internal error |
-| an element behind && has a function that reads the name | `x is int && renders(<Badge label="a" count={x}/>)` | an internal error |
-| a guard has an element with a function that reads a name of the arm | `k if renders(<Badge label="q" count={k}/>) => k` | an internal error |
 | the subject of a match by type is not hoisted | `match x ?? "none" { int => 1, string => 2 }` | an internal error |
