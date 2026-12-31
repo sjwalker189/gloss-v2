@@ -151,6 +151,9 @@ addCarriers(p):
         add("GlossOpen_" + n, none)
     for n in p.opaque:
         add("GlossOpaque_" + n, none)
+    for n in p.cores:
+        addText("GlossCore_" + n.name,
+                n.text, none)
     for n in p.deprecated:
         addText("GlossDeprecated_"
                 + n.name, n.text, none)
@@ -181,6 +184,7 @@ There are two forms. A constant with a name that says it all, such as `GlossPriv
 | `pub fn _id() {}` | `GlossPub__id = true` `_id` |
 | `pub struct Page { pub url: string, pub HTML: string }` | `GlossDeclaredField_Page_HTML = "HTML"` `Page` |
 | `pub opaque struct Id { n: int }` | `GlossOpaque_Id = true` `Id` |
+| `pub type Found ?int;` | `Found` `GlossCore_Found = "Option"` |
 | `@deprecated("use b") pub fn a() {}` | `GlossDeprecated_a = "use b"` `A` |
 | `pub const Limit = f(); fn f() int { 4 }` | `GlossFixed_Limit = true` `Limit` `f` |
 

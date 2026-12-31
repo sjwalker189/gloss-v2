@@ -99,7 +99,7 @@ nothingBack():
 | `delete` | of the key the type of the map's keys | no value |
 | `make` | a type, then whole numbers | the type |
 | `copy` | nothing | `int`: how many elements |
-| `matches` | of the second the type of the first | `bool` |
+| `matches` | of the second the type of the first, [if that has one](#matches) | `bool` |
 | `panic` `print` `println` `clear` `close` | nothing | no value |
 | `typeof` | nothing | `any`; it stands [[in a match => 2.15]] only |
 | `new` `recover` `complex` `real` `imag` | nothing | only in [the packages that keep Go's features](../ref/path-rules.md) |
@@ -478,26 +478,48 @@ none0(c):
 
 ```pseudo | Whether two values are equal in depth: matches(a, b).
 matches(e):
-    x <- valued(e.args[0].value, none)
-    t <- default(x.type)
-    v <- e.args[1].value
+    a <- e.args[0].value
+    b <- e.args[1].value
+    each <- contains(code(e.callee),
+        "<any>")
+    x <- valued(a, none)
+    if not each and x.mode /= Invalid
+            and untyped(x.type) and x.type
+            /= basic(UntypedNil):
+        y <- valued(b, none)
+        if y.mode /= Invalid and y.type
+                /= basic(Invalid)
+                and not untyped(y.type):
+            matched(x, y.type, a)
+        else:
+            matched(y, settled(x, a), b)
+        return value(basic(Bool))
+    t <- settled(x, a)
     h <- none
     if t /= basic(Invalid): h <- t
-    y <- valued(v, h)
-    if contains(code(e.callee), "<any>")
-            or y.mode = Invalid
-            or y.type = basic(Invalid)
-            or t = basic(Invalid):
-        return value(basic(Bool))
-    if assignable(y.type, t) /= ok:
-        error(v, "mismatched in a call",
-            local(t), local(y.type),
-            "matches")
-    else:
-        holds(y, t, v,
-            "argument to matches")
+    y <- valued(b, h)
+    if not each: matched(y, t, b)
     return value(basic(Bool))
+
+matched(x, t, at):
+    if x.mode = Invalid
+            or x.type = basic(Invalid)
+            or t = basic(Invalid):
+        return none
+    if wholeFraction(x)
+            and mayBeWhole(t):
+        holds(x, t, at,
+            "argument to matches")
+    else if assignable(x.type, t) /= ok:
+        error(at, "mismatched in a call",
+            local(t), local(x.type),
+            "matches")
+    else if not unfitShift(x, t, at):
+        holds(x, t, at,
+            "argument to matches")
 ```
+
+The two are compared as one type, that of the first. If the first is an untyped constant and the second has a type, it is that of the second: `matches(1, k)` compares two `i64` for a `k` of that type, as `1 == k` does.
 
 `matches<any>(a, b)` compares the two as `any`, so any types will do.
 

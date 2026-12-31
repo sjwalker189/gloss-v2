@@ -339,14 +339,8 @@ untaken(t, ps):
     if any(takesAll(p, t) for p in ps):
         return none
     got <- []
-    for p in alternatives(ps):
-        ts <- []
-        if p is TypePat or namesUnion(p)
-                or code(p) = "nil":
-            ts <- written(p)
-        else:
-            a <- memberOf(p, t)
-            if a /= none: ts <- [a]
+    for p in ps:
+        ts <- typesOf(p, t)
         if any(a /= none
                 and not has(t, a)
                 for a in ts):
@@ -364,9 +358,20 @@ untaken(t, ps):
         return Hole(texts: ["nil"],
             open: none)
     return none
+
+typesOf(p, t):
+    ts <- []
+    for q in alternatives([p]):
+        if q is TypePat or namesUnion(q)
+                or code(q) = "nil":
+            ts <- ts + written(q)
+        else:
+            a <- memberOf(q, t)
+            if a /= none: append a to ts
+    return ts
 ```
 
-In `got`, `none` stands for `nil`. An arm with a type that the union does not have is an error of its own, and perhaps it is meant for the one that would be missing. So nothing more is said then. [`memberOf`](names.md#where-the-value-is-a-union) and [`written`](match.md#a-match-on-the-type) are the procedures of the pages before.
+`typesOf(p, t)` are the types that the arm `p` names. In them, `none` stands for `nil`. An arm with a type that the union does not have is an error of its own, and perhaps it is meant for the one that would be missing. So nothing more is said then. [`memberOf`](names.md#where-the-value-is-a-union) and [`written`](match.md#a-match-on-the-type) are the procedures of the pages before.
 
 ## By hand
 

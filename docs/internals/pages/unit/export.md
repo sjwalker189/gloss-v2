@@ -28,7 +28,7 @@ The checker leaves a graph of records. These have all that is written, and the s
 {{check unitsite-records}}
 | Record | Fields |
 | --- | --- |
-| `Package` | `path` `name` `dir` `imports` `objects` `open` `opaque` `deprecated` |
+| `Package` | `path` `name` `dir` `imports` `objects` `open` `opaque` `cores` `deprecated` |
 | `Note` | `name` `text` |
 | `Const` | `name` `pkg` `pos` `pub` `typ` `value` |
 | `Var` | `name` `pkg` `pos` `pub` `typ` `embedded` `tag` `default` `fixed` |
@@ -57,6 +57,7 @@ The checker leaves a graph of records. These have all that is written, and the s
 
 Most fields say what they are. These do not:
 
+- `cores` of a package are its types that are declared from the prelude's `Option` or `Result`, as `type Found ?int` is, with `Option` or `Result` as the text of each.
 - `objects` of a package are those at the top of its files, sorted by name as bytes. A [[static function => 2.17]] `T.new` is among them, as a `Func` with the name `GlossStatic_T_new`, or `glossStatic_T_new` if it is not `pub`, and so are extension methods and the functions that [default methods](../methods/defaults.md) become. [Which name each gets](../ref/carriers.md) was decided by the checker.
 - `imports` are the packages that the source imports, in the order in which its files name them first. `dir` is the folder of the source.
 - `sig.recv` is the parameter `self`. `sig.tparams` has the type parameters of the function itself, and those of its type are at the type.

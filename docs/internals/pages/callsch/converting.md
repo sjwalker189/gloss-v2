@@ -144,7 +144,7 @@ converts(f, t):
             converts(f, m) for m in ms)
     u <- under(f)
     w <- under(t)
-    if identical(u, w): return true
+    if sameButTags(u, w): return true
     if sameEnum(unalias(f), unalias(t)):
         return sameVariants(u, w)
     if kindIn(f, numbers())
@@ -156,7 +156,7 @@ converts(f, t):
     if kindIn(f, texts()):
         return letters(w)
     if u is Pointer and w is Pointer:
-        return identical(under(u.elem),
+        return sameButTags(under(u.elem),
             under(w.elem))
     if u is Slice:
         if w is Pointer:
@@ -193,6 +193,8 @@ raws(p, t):
 ```
 
 The order matters for type parameters alone. `assignable` stands before them, so that a `T` converts to a `T` even if it may be anything. Every type that the parameter allows has to convert, and one that allows any type converts to nothing else. That is what `ms /= []` is for: `all` of an empty list would be true.
+
+`sameButTags` is `identical`, but that the fields of two structs without a name may have other [tags](../relations/identical.md#fields-and-methods).
 
 Two instances of one generic enum convert if the type arguments make no difference to what the variants hold. `Phase<Shut>` and `Phase<Open>` can be such, where the argument is only a mark for the checker.
 

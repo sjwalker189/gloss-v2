@@ -111,9 +111,12 @@ listed(f, p, n, path):
         if there is none:
             say noSuch at n
             return
-        say spelled at n
+        if not toolchains(n, p):
+            say spelled at n
     if o is not pub:
         say privateName at n
+    if toolchains(n, p):
+        say toolchainName at n
     if n is in f.star:
         take n out of f.star
             and out of f.names
@@ -122,7 +125,15 @@ listed(f, p, n, path):
         f.names[n] <- o
     else if f.names[n] is not o:
         say listedTwice at n
+
+toolchains(n, p):
+    return n begins with "Gloss_",
+        and p is a package of the
+            toolchain,
+        and this package is none
 ```
+
+The prelude and the library have some names that are `pub` only because the compiler and their other packages use them: `Gloss_str`, or `Gloss_Test` in `std.testing`. A program may not use one, wherever it is found, and may declare a `Gloss_mine` of its own. The program that `gloss test` writes may, and so may what [foreign blocks](../errors/foreign.md) are turned into.
 
 `last` and `n` are tokens, and the message stands at the first byte of the token.
 
@@ -149,6 +160,26 @@ ownNames():
 
 A name that came by a star first and then by a list is no longer in `f.star`, and stays.
 
+### Every other name of an import has to be its own
+
+The scope of the file is asked before that of the package. So after `import std.math;` a function `math` of the package could not be called in this file, and a reader of either would take the one for the other. That is refused, at the import, whichever file the declaration is in:
+
+```pseudo | After ownNames, for each file f.
+hiding(f):
+    for each import of f:
+        name <- the word after "as", or
+            the last of its path
+        if hidden(f, name):
+            say hidesOwn there
+        for each word n of its list:
+            if hidden(f, n):
+                say hidesOwnName at n
+
+hidden(f, n):
+    return the package declares n,
+        and n is in f.names
+```
+
 ### Where the error is said
 
 When a name in this file is looked up, [[the scopes are asked from the inside to the outside => 2.2]]: those of the function, that of the file, that of the package. If the name was in none of them, and it is in `f.two`, the search ends there, before the prelude and the language are asked. The name means nothing, and the message is `ofTwo`, with both paths, in the place of `undefined`.
@@ -168,17 +199,19 @@ When a name in this file is looked up, [[the scopes are asked from the inside to
 | `import std.slices.*; import std.math.*; fn f(x: max) {}` | `max is exported by both std.slices and std.math: import it by name, as in import a.b.{max}` |
 | `import std.ui.tui.*; import std.ui.html.*; fn f(x: Text) {}` | accepted |
 | `import std.math.*; fn f(x: e) {}` | `write E, not e: a name is written as it is declared` |
+| `import std.math; fn math() {}` | `math is the name of a declaration of this package, which the import hides: write import std.math as another name` |
+| `import std.math.{max}; fn max() {}` | `max is the name of a declaration of this package, which the import hides: leave it out here, and write math.max` |
+| `import std.math.*; fn max() {}` | accepted |
+| `import std.testing; import std.prelude.{Gloss_str}; fn f(t: testing.Gloss_Test) {}` | `Gloss_str is not for programs: a name that starts with Gloss_ is the toolchain's own` `Gloss_Test is not for programs: a name that starts with Gloss_ is the toolchain's own` |
 
-## An import that hides a declaration
-
-After `import std.math;` a function `math` of the package cannot be called in this file, for the scope of the file is asked first. Nothing says so, neither in these steps nor in the compiler, which has a warning only for a variable in a function that hides a package.
+A variable in a function may have the name of a package that the file imports. The compiler gives a warning for it.
 
 {{check resolvepage-binds}}
 | Imports of a file | Name | Stands for |
 | --- | --- | --- |
 | `import std.slices.*; import std.math.*;` | `max` | one of two, `std.slices` and `std.math` |
 | `import std.slices.*;` | `max` | `slices.max` |
-| `import std.math; fn math() {}` | `math` | the package `math` |
+| `import std.math as m;` | `m` | the package `math` |
 
 ## Cost, and what to leave out
 
