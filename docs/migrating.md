@@ -1276,3 +1276,6 @@ is refused.
 - **`pub fn size` and `pub fn size_` beside a `struct Size`**, or anything
   called `Size_` there, are an error: the two would be linked under one
   name, and stopped the compiler. Name one of them otherwise.
+- **`fmt` prints an enum in a private field** as it prints one anywhere
+  else: `{None}` for a `struct S { a: ?int }`, where it was `{{[] 0 0}}`, the
+  slots that the enum is stored in. A test that compares such output changes.
