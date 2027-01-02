@@ -88,6 +88,9 @@ is held to is in the last column.
 | `typedata` | stage | `typedata NAME...`: the same as lines of data | the checker |
 | `scopes` | stage | `scopes FUNC`: the scopes around the body of a function, with their names | the checker |
 | `names` | stage | `names FUNC` or `names Type.name`: the names in a function, and what each use stands for | the page's steps, which are held to the checker |
+| `frame-facts` | check | the facts of an operation that the steps of 4.21 ask for, and the flag that says each | the steps |
+| `frame-places` | check | the variables of `price` in `running/frame.gl`, their offsets, and their distance from SP on two machines | the bytes of its instructions |
+| `frame-state` | check | the fields of the records of 4.21 | the program that reads a function for the steps |
 | `funcnum-bounds` | check | the bits of the number of a failed bounds check | the function that makes it |
 | `funcnum-limits` | check | names and values | the constants of `internal/abi` |
 | `grammar-parses` | check | a sample, and "taken" or "refused" | the parser |

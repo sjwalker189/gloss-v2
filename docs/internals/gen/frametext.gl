@@ -1,0 +1,308 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The functions of chapter 4.21 as text: what running/frame/record.gl writes.
+// This file reads them for the pseudocode of the pages (buildrun.gl), and
+// writes what that has found.
+//
+//	machine arm64
+//	optimize                               unless the compiler was told not to
+//	type t1 plain 24 8 pointers fat | string    kind, size, alignment, marks, name
+//	var n1 a auto t1 0 2.53316 addrtaken  name, class, type, offset, position, marks
+//	name n1+8:t2 v5 v6                     the values that a part of a variable has had
+//	stored b2 v7                           the spills that count as used at the end of b2
+//	b1 If v12 -> b2.0 b3.1                 kind, controls, ways out
+//	  v7 Add64 t3 2.53329 5 n1 n1+8:t2 v3  operation, type, position, auxInt, aux, home, arguments
+//
+// A type is of the kind plain, memory, flags, void or tuple. An aux is "-", a
+// variable, or a part of one, n1+8. A home is "-", "reg" for any register, or
+// a place on the stack. An argument that no line begins with has been removed.
+//
+// What is made of a function is, for the slots:
+//
+//	new n5 .autotmp_4 t2 2.53316           a variable that was made
+//	v7 n5+0                                the place of a value that had none
+//
+// and for the frame:
+//
+//	share n3 n4                            the first lends its place to the others
+//	place n3 -24                           the variables in their order, with their offsets
+//	unused n6
+//	locals 24 pointers 0 align 8
+//	args 8 frame 48
+
+import std.text;
+
+struct Frametext {
+	run: *BuildRun,
+	fn_: *BuildrunRec,
+	names: Map<string, *BuildrunRec> = {},
+	values: List<*BuildrunRec> = [], // in the order of the blocks
+	homeless: List<*BuildrunRec> = [], // those without a home at first
+	had: int = 0, // so many variables there were
+}
+
+fn frametextNumber(s: string) BuildrunVal { BuildrunVal.Num(i64.parse(s).unwrap(0)) }
+
+impl Frametext {
+	fn put(&self, r: *BuildrunRec, name: string, v: BuildrunVal) { self.run.put(r, name, v); }
+
+	fn get(&self, r: *BuildrunRec, name: string) BuildrunVal { return self.run.get(r, name); }
+
+	fn list(&self, r: *BuildrunRec, name: string) List<BuildrunVal> { return self.run.items(self.get(r, name)); }
+
+	fn str(&self, r: *BuildrunRec, name: string) string { return self.run.str(self.get(r, name)); }
+
+	fn num(&self, r: *BuildrunRec, name: string) i64 { return self.run.num(self.get(r, name)); }
+
+	fn position(&self, s: string) BuildrunVal {
+		val p = self.run.rec("position");
+		val file, place = s.cut(".").unwrap((s, "0"));
+		self.put(p, "file", frametextNumber(file));
+		self.put(p, "place", frametextNumber(place));
+		return BuildrunVal.Rec(p);
+	}
+
+	fn position_(&self, r: *BuildrunRec) string {
+		return if val Rec(p) = self.get(r, "pos") { `${self.num(p, "file")}.${self.num(p, "place")}` } else { "?" };
+	}
+
+	// named is n1 for a variable.
+	fn named(&self, v: BuildrunVal) string { return if val Rec(r) = v { `n${self.num(r, "id")}` } else { "?" }; }
+
+	fn slot(&self, v: BuildrunVal) string {
+		return match v {
+			Rec(r) => `${self.named(self.get(r, "var"))}+${self.num(r, "off")}`,
+			Text(s) => s,
+			_ => "-",
+		};
+	}
+
+	fn typed(&self, r: *BuildrunRec) string { return if val Rec(t) = self.get(r, "type") { self.str(t, "name") } else { "?" }; }
+}
+
+// frametextRead makes the records that the steps work on.
+fn frametextRead(run: *BuildRun, src: string, facts: BuildrunVal) *Frametext {
+	run.globals = make(List<BuildrunVal>, len(run.program.notation.given));
+	val f = run.rec("function");
+	val t = &Frametext(run: run, fn_: f);
+	run.setGlobal("fn", BuildrunVal.Rec(f));
+	val types: Map<string, *BuildrunRec> = {};
+	val blocks: Map<string, *BuildrunRec> = {};
+	val values: Map<string, *BuildrunRec> = {};
+	val order: List<*BuildrunRec> = [];
+	var args, controls: List<(*BuildrunRec, List<string>)> = [], [];
+	var ways: List<List<string>> = [];
+	var parts, stored: List<List<string>> = [], [];
+	val typed = (s: string) => match types.get(s) {
+		Some(r) => BuildrunVal.Rec(r),
+		None => run.fail("no type " + s),
+	};
+	val named = (s: string) => match t.names.get(s) {
+		Some(r) => BuildrunVal.Rec(r),
+		None => run.fail("no variable " + s),
+	};
+	val slot = (s: string) => {
+		val n, rest = s.cut("+").unwrap((s, ""));
+		val off, of = rest.cut(":").unwrap((rest, ""));
+		val r = run.rec("Slot");
+		t.put(r, "var", named(n));
+		t.put(r, "off", frametextNumber(off));
+		t.put(r, "type", typed(of));
+		return BuildrunVal.Rec(r);
+	};
+	val yes = BuildrunVal.Bool(true);
+	val no = BuildrunVal.Bool(false);
+	t.put(f, "facts", facts);
+	t.put(f, "optimize", no);
+	for l in src.split("\n") {
+		if l == "" {
+			continue;
+		}
+		val w = l.trimStart().split(" ").collect();
+		if l.startsWith("  v") {
+			val v = run.rec("value");
+			values[w[0]] = v;
+			t.values.push(v);
+			t.put(v, "id", frametextNumber(w[0][1:]));
+			t.put(v, "op", BuildrunVal.Text(w[1]));
+			t.put(v, "type", typed(w[2]));
+			t.put(v, "pos", t.position(w[3]));
+			t.put(v, "auxInt", frametextNumber(w[4]));
+			if val Some(x) = w[5].cut("+") {
+				t.put(v, "aux", named(x.0));
+				t.put(v, "auxOff", frametextNumber(x.1));
+			} else if w[5] != "-" {
+				t.put(v, "aux", named(w[5]));
+			}
+			match w[6] {
+				"-" => t.homeless.push(v),
+				"reg" => t.put(v, "home", BuildrunVal.Text("reg")),
+				_ => t.put(v, "home", slot(w[6])),
+			}
+			val b = order[len(order) - 1];
+			t.put(v, "block", BuildrunVal.Rec(b));
+			if val List(own) = t.get(b, "values") {
+				own.items.push(BuildrunVal.Rec(v));
+			}
+			args.push((v, w[7:].concat()));
+		} else if l.startsWith("b") {
+			val b = run.rec("block");
+			blocks[w[0]] = b;
+			order.push(b);
+			t.put(b, "id", frametextNumber(w[0][1:]));
+			t.put(b, "kind", BuildrunVal.Text(w[1]));
+			t.put(b, "values", buildrunItems([]));
+			t.put(b, "stored", buildrunItems([]));
+			val arrow = w.indexOf("->").unwrap(len(w) - 1);
+			controls.push((b, w[2:arrow].concat()));
+			ways.push(w[arrow + 1:].concat());
+		} else {
+			match w[0] {
+				"machine" => t.put(f, "machine", BuildrunVal.Text(w[1])),
+				"optimize" => t.put(f, "optimize", yes),
+				"type" => {
+					val r = run.rec("type");
+					types[w[1]] = r;
+					t.put(r, "name", BuildrunVal.Text(w[1]));
+					t.put(r, "kind", BuildrunVal.Text(w[2]));
+					t.put(r, "size", frametextNumber(w[3]));
+					t.put(r, "align", frametextNumber(w[4]));
+					val marks = w[5:w.indexOf("|").unwrap(len(w))];
+					t.put(r, "pointers", BuildrunVal.Bool(marks.contains("pointers")));
+				}
+				"var" => {
+					val n = run.rec("variable");
+					t.names[w[1]] = n;
+					t.put(n, "id", frametextNumber(w[1][1:]));
+					t.put(n, "name", BuildrunVal.Text(w[2]));
+					t.put(n, "class", BuildrunVal.Text(w[3]));
+					t.put(n, "type", typed(w[4]));
+					t.put(n, "offset", frametextNumber(w[5]));
+					t.put(n, "pos", t.position(w[6]));
+					for m in ["inregs", "addrtaken", "unmergeable", "deferslot", "zeroed"] {
+						t.put(n, m, BuildrunVal.Bool(w[7:].contains(m)));
+					}
+					t.put(n, "absent", BuildrunVal.Bool(w[7:].contains("absent")));
+				}
+				"name" => parts.push(w),
+				"stored" => stored.push(w),
+				_ => _ = run.fail("what is " + l),
+			}
+		}
+	}
+	// What has been removed is a value in no block.
+	val find = (s: string) => {
+		if values.get(s).isNone() {
+			val v = run.rec("value");
+			t.put(v, "id", frametextNumber(s[1:]));
+			t.put(v, "op", BuildrunVal.Text("OpInvalid"));
+			values[s] = v;
+		}
+		return BuildrunVal.Rec(values.get(s).expect(s));
+	};
+	for a in args {
+		t.put(a.0, "args", buildrunItems(a.1.map(x => find(x)).collect()));
+	}
+	for c in controls {
+		t.put(c.0, "controls", buildrunItems(c.1.map(x => find(x)).collect()));
+	}
+	for w in stored {
+		if val Some(b) = blocks.get(w[1]) {
+			t.put(b, "stored", buildrunItems(w[2:].map(x => find(x)).collect()));
+		}
+	}
+	t.put(f, "names", buildrunItems(parts.map(w => {
+		val s = slot(w[1]);
+		if val Rec(r) = s {
+			t.put(r, "values", buildrunItems(w[2:].map(x => find(x)).collect()));
+		}
+		return s;
+	}).collect()));
+	var preds: Map<string, List<(int, BuildrunVal)>> = {};
+	val edge = (b: *BuildrunRec, i: int) => {
+		val e = run.rec("edge");
+		t.put(e, "block", BuildrunVal.Rec(b));
+		t.put(e, "index", BuildrunVal.Num(i64(i)));
+		return BuildrunVal.Rec(e);
+	};
+	for i, b in order {
+		var out: List<BuildrunVal> = [];
+		for k, x in ways[i] {
+			val to, n = x.cut(".").unwrap((x, "0"));
+			val at = int.parse(n).unwrap(0);
+			match blocks.get(to) {
+				Some(c) => out.push(edge(c, at)),
+				None => _ = run.fail("no block " + to),
+			}
+			preds[to] = preds.get(to).unwrap([]).concat([(at, edge(b, k))]);
+		}
+		t.put(b, "succs", buildrunItems(out));
+	}
+	for name, b in blocks {
+		t.put(b, "preds", buildrunItems(preds.get(name).unwrap([]).sortedBy((x, y) => x.0 - y.0).map(x => x.1).collect()));
+	}
+	t.put(f, "blocks", buildrunItems(order.map(b => BuildrunVal.Rec(b)).collect()));
+	val vars: List<BuildrunVal> = [];
+	for l in src.split("\n").filter(l => l.startsWith("var ")) {
+		val n = t.names.get(l.split(" ").collect()[1]).expect(l);
+		if !buildrunYes(t.get(n, "absent")) {
+			vars.push(BuildrunVal.Rec(n));
+		}
+	}
+	t.had = len(vars);
+	t.put(f, "vars", buildrunItems(vars));
+	return t;
+}
+
+impl Frametext {
+	// slots is what the first half of the chapter has made.
+	fn slots(&self) string {
+		val out = &text.Builder();
+		// (New variables have no number yet: they follow all others.)
+		var next = len(self.names);
+		for x in self.list(self.fn_, "vars")[self.had:] {
+			if val Rec(n) = x {
+				next++;
+				self.put(n, "id", BuildrunVal.Num(i64(next)));
+				out.add(`new n${next} ${self.str(n, "name")} ${self.typed(n)} ${self.position_(n)}` + "\n");
+				if self.str(n, "class") != "auto" || !buildrunYes(self.get(n, "unmergeable")) {
+					_ = self.run.fail("a new variable that is not auto, or not marked unmergeable");
+				}
+			}
+		}
+		for v in self.homeless {
+			val s = self.slot(self.get(v, "home"));
+			if s != "-" {
+				out.add(`v${self.num(v, "id")} ${s}` + "\n");
+			}
+		}
+		return out.string();
+	}
+
+	// frame is what the second half has made: the size of the frame is what
+	// it gives back.
+	fn frame(&self) string {
+		val out = &text.Builder();
+		val f = self.fn_;
+		for x in self.list(f, "shares") {
+			out.add("share" + text.join(self.run.items(x).map(n => " " + self.named(n)), "") + "\n");
+		}
+		for x in self.list(f, "vars") {
+			if val Rec(n) = x {
+				val inside = self.str(n, "class") == "auto" || self.str(n, "class") == "result" && buildrunYes(self.get(n, "inregs"));
+				out.add(`place ${self.named(x)}${if inside { ` ${self.num(n, "offset")}` } else { "" }}` + "\n");
+			}
+		}
+		val more = self.list(f, "unused");
+		if len(more) > 0 {
+			out.add("unused" + text.join(more.map(n => " " + self.named(n)), "") + "\n");
+		}
+		out.add(`locals ${self.num(f, "size")} pointers ${self.num(f, "pointers")} align 8` + "\n");
+		out.add(`args ${self.num(f, "args")} frame ${self.num(f, "frame")}` + "\n");
+		return out.string();
+	}
+}
