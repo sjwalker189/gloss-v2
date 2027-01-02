@@ -13,7 +13,7 @@ search: How the Gloss compiler lets large variables on the stack share a place i
 
 {{code docs/internals/running/frame.gl either}}
 
-`large` is like `small`, with other shapes. Both are inlined into `either`. A literal is first put together in a variable of its own, `.autotmp_10` and `.autotmp_11`, and then copied into `a` and `b`. Only one arm of the `if` runs, so one place does for the first two:
+`longest` gives the largest area among the four shapes. `large` is like `small`, with other shapes. Both are inlined into `either`. A literal is first put together in a variable of its own, `.autotmp_10` and `.autotmp_11`, and then copied into `a` and `b`. Only one arm of the `if` runs, so one place does for the first two:
 
 {{dump asm either in running/frame.gl :: MOVD $main..autotmp_10 | e1 63 03 91 | In the first arm: the address of `.autotmp_10`, to clear the variable.}}
 
