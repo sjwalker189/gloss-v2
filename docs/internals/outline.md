@@ -2,7 +2,7 @@
 
 This is what the site will hold when it is complete, chapter by chapter, and in what order it is written. It is for the people who write it. `README.md` has the format of a page and what is checked.
 
-The aim is the owner's: "Someone who reads the entire site should be able to implement the project again on their own." So the plan has **211 chapters on 263 pages**, and **36 reference chapters**, written, whose 85 pages are made from the source. **167 chapters are required** to build a working Gloss again; 44 are optional, and each says what is lost without it. That is about 690,000 words, estimated from the sizes of the chapters.
+The aim is the owner's: "Someone who reads the entire site should be able to implement the project again on their own." So the plan has **211 chapters on 276 pages**, and **36 reference chapters**, written, whose 85 pages are made from the source. **167 chapters are required** to build a working Gloss again; 44 are optional, and each says what is lost without it. That is about 690,000 words, estimated from the sizes of the chapters.
 
 The chapters are in reading order and in building order at once: none depends on a later one. Supporting chapters (system calls, testing, the prelude) stand where they are first needed, so their letters recur along the way.
 
@@ -13,7 +13,7 @@ The site's check holds this file to the tree and to the site. Every source a cha
 | Language definition and plan (L) | 3 | 4 | 3 | 0 | 8,600 |
 | 1 Reading source | 11 | 11 | 10 | 1 | 28,800 |
 | 2 Understanding it | 18 | 24 | 18 | 0 | 61,700 |
-| 3 Lowering | 42 | 52 | 34 | 8 | 128,700 |
+| 3 Lowering | 42 | 65 | 34 | 8 | 128,700 |
 | 4 SSA | 27 | 47 | 20 | 7 | 99,200 |
 | 5 Machine code | 16 | 18 | 10 | 6 | 53,200 |
 | The assembler's language (A) | 3 | 3 | 3 | 0 | 7,600 |
@@ -26,7 +26,7 @@ The site's check holds this file to the tree and to the site. Every source a cha
 | Bootstrapping (Z) | 3 | 6 | 2 | 1 | 18,800 |
 | Testing and debugging each stage (T) | 6 | 6 | 6 | 0 | 13,200 |
 | Tools on the same trees (X) | 4 | 5 | 0 | 4 | 11,000 |
-| **All** | **211** | **263** | **167** | **44** | **687,900** |
+| **All** | **211** | **276** | **167** | **44** | **687,900** |
 
 ## What most threatens the aim
 
