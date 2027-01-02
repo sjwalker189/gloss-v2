@@ -17,6 +17,7 @@ These words come from elsewhere. The table serves [the page before](sharing.md) 
 | `string(r)` | the next value, a text |
 | `typeRef`, `typeOf`, `nameOf`, `selector`, `position`, `objectAt` | [the procedures of 3.19](../reading/unit.md) |
 | `symbol`, `symbolIn`, `basic`, `under`, `hasShape`, `identical`, `linkText`, `methodSymbol` | [the same as there](../reading/unit.md) |
+| `nodesBelow(n)` | [`n` and all nodes below it](../reading/calls.md) |
 | `outside(t)` | whether `t` has the flag [`typeNotInHeap`](../backtypes/types.md#named-types) |
 | `shortened(s)` | `s`, or if it has more than 500 bytes, 64 hexadecimal digits: [the hash](../backtypes/types.md#shapes) |
 | `lastPart(s, x)` | the end of `s` from the last place where `x` begins, or `""` if it is not in `s` |
