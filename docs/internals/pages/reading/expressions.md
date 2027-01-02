@@ -24,7 +24,8 @@ A statement says what to do, and there is little to decide. An expression has a 
 | `outerValue(n)` | the variable in `v.f[2].g`, going through structs, arrays and `CONVNOP`, but not through pointers |
 | `isOnePointer(t)` | whether `t` is [an enum without a tag](../backtypes/pointers.md#an-enum-that-is-one-pointer) |
 | `hasShape(t)` | whether `t` is [a shape](../backtypes/types.md#shapes) or made of one |
-| `curried`, `wrapped`, `withShape`, `instanceRef`, `instanceMethod`, `parameterMethod`, `derivedDescriptor`, `dictionaryWord`, `tableAt` | the work on generic functions, [[in 3.21 => 3.21]] |
+| `curried`, `wrapped`, `itsReceiver`, `ownReceiver`, `mayWrite`, `instanceRef`, `instanceMethod`, `parameterMethod`, `derivedDescriptor`, `dictionaryWord`, `tableAt` | the work on generic functions, [[in 3.21 => 3.21]] |
+| `noteMethodValue` | remembers a method that is used as a value, for [the function that it needs](../wrappers/methods.md#a-method-as-a-value) |
 
 ```pseudo | The door, and the leaves.
 expression(r):
@@ -181,10 +182,16 @@ In an index the map's descriptor comes behind it, for the runtime asks for it. T
 
 ```pseudo | Calls, the forms of a method, and several values from one.
 exprCall(r):
+    later <- r.later
+    r.later <- false
     first <- []
+    word <- none
     if bool(r):
         recv <- expression(r)
         m, f, dict <- methodRef(r)
+        word <- r.receiver
+        if f is METHEXPR:
+            recv, f <- loaded(recv, f)
         if recv.typ is Interface and
                 f is METHEXPR:
             f <- typeNode(XDOT(pos: f.pos,
@@ -202,14 +209,30 @@ exprCall(r):
     else:
         f <- expression(r)
     pos <- position(r)
-    args <- first + several(r)
+    args <- several(r)
+    if word /= none and (later or
+            any(mayWrite(a)
+            for a in args)):
+        first[0] <- ownReceiver(r, pos,
+            first[0], word)
     n <- typeNode(CALL(pos: pos, fun: f,
-        args: args, isDDD: bool(r)),
+        args: first + args,
+        isDDD: bool(r)),
         [Statement, Value])
     if n is APPEND, COPY, DELETE,
             UNSAFESLICE:
         n.rType <- descriptor(r, pos)
     return n
+
+loaded(x, m):
+    if x.typ is not Pointer or
+            m.selection.typ.recv.typ
+            is Pointer:
+        return x, m
+    v <- DEREF(pos: m.pos, x: x, tc: 1,
+        typ: x.typ.elem, implicit: true)
+    return v, methodExpr(m.pos, v.typ,
+        m.sel)
 
 several(r):
     if not bool(r):
@@ -242,6 +265,7 @@ converted2(r, pos, x):
     return value(n)
 
 methodRef(r):
+    r.receiver <- none
     recv <- type(r)
     own <- bool(r)
     t <- none
@@ -300,9 +324,13 @@ exprMethodVal(r):
     pos <- position(r)
     m, f, dict <- methodRef(r)
     if m is METHEXPR:
-        x <- withShape(x, m)
-        return value(XDOT(pos: pos, x: x,
+        x <- itsReceiver(pos, x, m)
+        n <- value(XDOT(pos: pos, x: x,
             sel: m.sel))
+        noteMethodValue(n)
+        return n
+    x <- ownReceiver(r, pos, x,
+        r.receiver)
     return curried(r, pos, f, x, dict)
 
 exprMethodExpr(r):
@@ -326,6 +354,8 @@ exprMethodExpr(r):
 ```
 
 A call begins with two marks: whether it is a call of a method, and if not, whether it calls an instance of a generic function. `s.m(x)` comes as the receiver, then the method, then the arguments, and becomes `S.m(s, x)`. Only a method of an interface stays what it was. `exprRecv` brings the receiver into the form that the method wants, with an address or a value behind a pointer. If there is nothing to take the address of, the value is put into a temporary first.
+
+With an `x` of a type parameter the front end cannot know whether `x.m` has to load a value. `loaded` does it where the type argument is known, and `ownReceiver` in a shared body, [[for calls that come later => 3.21]].
 
 `several` reads the values of an assignment, a `return` or a call. If one call gives them all, its results go to temporaries, and each is converted by itself. The assignment hangs in front of the first value, so that it happens before any is used.
 

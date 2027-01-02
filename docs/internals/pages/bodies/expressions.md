@@ -241,6 +241,8 @@ as(b, pos, from, x, to):
 
 ```pseudo | Any expression, with its type around it.
 expr(b, e):
+    if isBlank(b, e):
+        return expr(b, b.pipe)
     if e is ParenExpr:
         return expr(b, e.inner)
     v <- held(b, e)

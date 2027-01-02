@@ -20,7 +20,7 @@ The checker has [matched arguments and parameters](../callsch/arguments.md) and 
 | `params`, `results`, `variadic` | a signature | its parameters (`name`, `type`, `default`), the types of its results, and whether the last parameter takes the rest. `results` of a call is there if it has several |
 | `several` | a call | whether its only argument is a call with several results |
 | `extends`, `how` | a callee | the extension method that it finds: `instance` or `symbol`, the type of its receiver, and whether that is the "address" or the "dereference" of what is there |
-| `ofInstance`, `wraps` | a callee | whether it selects from a type with type arguments; whether it is `Some`, `Ok` or `Err` of the prelude |
+| `ofInstance`, `wraps` | a callee | whether it selects from a type with type arguments, as `p.m` or as `Pack<int>.m`; whether it is `Some`, `Ok` or `Err` of the prelude |
 | `wantsPointer` | a method | whether its receiver is a pointer. Its `type` is that of the value it is called on, `args` are its own type arguments |
 | `function` | a method | its full name, if it has type parameters of its own |
 | `converts`, `builtin`, `asAny`, `embeds` | a call | whether `T(x)` converts to a struct; the name of the built-in function; whether that has `<any>` behind it; the text of a file that `#embed` names |
@@ -82,7 +82,7 @@ callOf(b, c):
     if f is InstantiateExpr: g <- f.base
     s <- none
     if g is FieldExpr: s <- g.selects
-    if s is Method
+    if s is Method and held(b, g) = none
             and g.base.mode /= "TypeExpr":
         x, to <- receiver(b, g, s)
         callee <- Bound(x: x,
@@ -113,6 +113,8 @@ isTuple(b, e):
 ```
 
 `Some`, `Ok` and `Err` are functions of the prelude, because `xs.map(Some)` has to work. A call of one with one argument is written as [the variant](expressions.md#a-value-in-an-enum) at once.
+
+A method `x.m` that is held already, for an `x` of a type parameter, [is a value in a variable](hoisting.md#the-order-of-evaluation), and called as one.
 
 A method of a generic type gets an `exprReshape` more around its call. The function that is called was compiled for the type's form, and gives its result in that form.
 

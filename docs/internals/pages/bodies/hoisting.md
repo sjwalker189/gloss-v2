@@ -42,7 +42,8 @@ held(b, n):
     return none
 
 hold(b, n, v):
-    append Held(node: n, var: v) to b.held
+    b.held <- [Held(node: n, var: v)]
+        + b.held
 
 temp(b, t, n):
     b.temps <- b.temps + 1
@@ -322,11 +323,15 @@ calleeFirst(b, n, ch):
         return none
     x <- n.base
     s <- n.selects
-    if n.object /= none
-            or isBlank(b, x) or x.mode
-                not in ["Value",
-                    "Variable"]:
+    if n.object /= none: return none
+    late <- (ch.calls or ch.vars /= [])
+        and loads(b, n)
+    if isBlank(b, x):
+        if late:
+            loadFirst(b, n, b.pipe, ch)
         return none
+    if x.mode not in ["Value",
+            "Variable"]: return none
     if s is not Method
             and n.extends = none:
         valueFirst(b, n, ch)
@@ -335,8 +340,38 @@ calleeFirst(b, n, ch):
             and not isPointer(typeOf(b,
                 x)):
         placeFirst(b, x, ch)
+    else if late: loadFirst(b, n, x, ch)
     else: valueFirst(b, x, ch)
     return none
+
+loads(b, n):
+    if n.extends /= none:
+        return n.extends.how
+            = "dereference"
+    t <- typeOf(b, n.base)
+    return n.selects is Method
+        and (t is TypeParam
+            or isPointer(t) and not
+                n.selects.wantsPointer)
+
+loadFirst(b, n, x, ch):
+    t <- typeOf(b, x)
+    if not isPointer(t):
+        return valueFirst(b, n, ch)
+    hoist(b, x)
+    hold(b, x, copied(b, x, t))
+    return none
+
+copied(b, x, t):
+    v <- temp(b, t.under.elem, x)
+    define(b, v, exprUnaryOp(
+        op: "ODEREF", pos: x.pos,
+        x: expr(b, x)))
+    r <- temp(b, t, x)
+    define(b, r, exprUnaryOp(
+        op: "OADDR", pos: x.pos,
+        x: localOf(b, v)))
+    return r
 
 placeFirst(b, n, ch):
     if n is NameExpr: return none
@@ -361,6 +396,8 @@ wasFirst(b, n, ch):
         define(b, v, conv(b, x, t))
         hold(b, n, v)
 ```
+
+A pointer before the dot has one more thing to keep. If the method takes `self`, `p.m(e)` means `(*p).m(e)`, and the operand is what `p` leads to, not `p`. `e` can change that while `p` stays the same. So `loadFirst` makes a copy, and `p` becomes a pointer to the copy. The call stays as it is, and loads from there. For a `p` of a type parameter nobody knows here whether it is a pointer. There the method value `p.m` is kept, for which [the back end](../reading/expressions.md) makes the copy if there is one to make.
 
 `x += e` reads `x` before `e` is worked out. If `e` is hoisted and can change `x`, the old value is kept, and the [assignment](statements.md#declarations-and-assignments) becomes `x = old + e`.
 
@@ -781,7 +818,7 @@ chain(b, n):
     for e in path:
         e.type <- e.inner.type
         e.mode <- e.inner.mode
-    for e in path: chainArgs(b, e)
+    for e in path: chainArgs(b, e, x)
     if r = none:
         emit(b, stmtExpr(x: expr(b, n)))
     else:
@@ -814,12 +851,30 @@ chainPath(n, f):
         append n to path
     return path
 
-chainArgs(b, e):
+chainArgs(b, e, x):
     if e is BinaryExpr:
         hoist(b, e.left)
         e <- e.right
     if e is CallExpr:
+        if any(needsHoist(b, a)
+                for a in e.args):
+            chainLoad(b, e.callee, x)
         hoistAll(b, e, e.args, none)
+
+chainLoad(b, f, x):
+    if f is InstantiateExpr: f <- f.base
+    if f is not FieldExpr
+            or not loads(b, f):
+        return none
+    t <- typeOf(b, x)
+    if isPointer(t):
+        o <- last(b.over)
+        o.x <- localOf(b, copied(b, x, t))
+        return none
+    v <- temp(b, typeOf(b, f), f)
+    define(b, v, expr(b, f))
+    hold(b, f, v)
+    return none
 ```
 
 A chain goes on to the end: in `p?.x.y()` without a value neither `x` nor `y` is looked at, nor the arguments of `y`. The result is an `Option` of what the last link gives, or that itself if it is an `Option` already.

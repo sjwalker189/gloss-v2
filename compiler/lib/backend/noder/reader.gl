@@ -559,6 +559,16 @@ impl PkgReader {
 			ot = objw.symPtr(lsym, ot, rsym, 0);
 		}
 
+		assertOffset("type param receivers", dict.typeParamReceiversOffset());
+		for info in dict.typeParamMethodExprs {
+			val typeParam = dict.targs[info.typeParamIdx];
+			if takesElem(typeParam, info.method) && !typeParam.elem().notInHeap() {
+				ot = objw.symPtr(lsym, ot, reflectdata.typeLinksym(typeParam.elem()), 0);
+			} else {
+				ot += types.ptrSize;
+			}
+		}
+
 		assertOffset("subdictionaries", dict.subdictsOffset());
 		for info in dict.subdicts {
 			val explicits = self.typListIdx(info.explicits, dict);
@@ -669,6 +679,13 @@ impl PkgReader {
 	}
 }
 
+// takesElem reports whether typ is a pointer, *T, and the method sym of it
+// is one of T that takes its receiver by value: x.m of an x of type typ
+// then loads *x, where x.m is written.
+fn takesElem(typ: *types.Type, sym: *types.Sym) bool {
+	return typ.isPtr() && !typecheck.newMethodExpr(src.noXPos, typ, sym).selection.Type.recv().Type.isPtr();
+}
+
 // monoFuncs holds the instances of generic functions that have their
 // own bodies (ReaderDict.mono): a call of one is of it, with no
 // dictionary.
@@ -754,6 +771,13 @@ struct Reader {
 
 	// dictParam is the .dict param, if any.
 	dictParam: *ir.Name,
+
+	// recvWord is the dictionary's word on the receiver of the method that
+	// methodExpr read last, or -1. See ownReceiver.
+	recvWord: int,
+
+	// callLater is set while the call of a defer or go statement is read.
+	callLater: bool,
 
 	// synthetic is a callback function to construct a synthetic
 	// function body. It's used for creating the bodies of function
@@ -1615,7 +1639,9 @@ impl Reader {
 			stmtCall => {
 				val pos = self.pos();
 				val op = self.op();
+				self.callLater = true;
 				val call = self.expr();
+				self.callLater = false;
 				val stmt = ir.newGoDeferStmt(pos, op, call);
 				if op == ir.odefer {
 					val x = self.optExpr();
@@ -2117,6 +2143,7 @@ impl Reader {
 
 					// For more complicated method expressions, we construct a
 					// function literal wrapper.
+					recv = self.ownReceiver(pos, recv, self.recvWord);
 					return self.curry(origPos, true, baseFn, recv, dictPtr);
 				}
 				exprMethodExpr => {
@@ -2275,11 +2302,24 @@ impl Reader {
 					return x;
 				}
 				exprCall => {
+					// (The call of a defer or go statement, and none in it.)
+					val later = self.callLater;
+					self.callLater = false;
+
 					var fun: ir.Node;
 					var args: ir.Nodes;
+					var recvWord = -1;
 					if self.bool() { // method call
-						val recv = self.expr();
-						val _, method, dictPtr = self.methodExpr();
+						var recv = self.expr();
+						var _, method, dictPtr = self.methodExpr();
+						recvWord = self.recvWord;
+						if val m, ok = method.(*ir.SelectorExpr); ok && m.op() == ir.omethexpr && recv.Type().isPtr() && !m.selection.Type.recv().Type.isPtr() {
+							// A type parameter's method, where the type
+							// argument is known, and a pointer. Everywhere
+							// else the front end has written the load.
+							recv = implicit(Deref(m.pos(), recv.Type().elem(), recv));
+							method = typecheck.newMethodExpr(m.pos(), recv.Type(), m.sel);
+						}
 
 						if recv.Type().isInterface() && method.op() == ir.omethexpr {
 							val method = method.(*ir.SelectorExpr);
@@ -2319,7 +2359,11 @@ impl Reader {
 						fun = self.expr();
 					}
 					val pos = self.pos();
-					args.append(self.multiExpr()...);
+					val rest = self.multiExpr();
+					if recvWord >= 0 && (later || rest.any(mayWrite)) {
+						args[0] = self.ownReceiver(pos, args[0], recvWord);
+					}
+					args.append(rest...);
 					val dots = self.bool();
 					val n = typecheck.call(pos, fun, args, dots);
 					match n.op() {
@@ -2824,7 +2868,11 @@ impl Reader {
 	// For callers that want to return a method expression without
 	// invoking it, they may return wrapperFn if it's non-nil; but
 	// otherwise, they need to create their own wrapper.
+	//
+	// If the method is a type parameter's and found in the dictionary,
+	// recvWord is set to the word there that ownReceiver wants.
 	fn methodExpr(&self) (wrapperFn: ir.Node, baseFn: ir.Node, dictPtr: ir.Node) {
+		self.recvWord = -1;
 		val recv = self.typ();
 
 		var sig: *types.Type;
@@ -2846,6 +2894,7 @@ impl Reader {
 				return fn_, fn_, nil;
 			}
 			val word = self.dictWord(pos, self.dict.typeParamMethodExprsOffset() + idx);
+			self.recvWord = self.dict.typeParamReceiversOffset() + idx;
 
 			// TODO(mdempsky): If the type parameter was instantiated with an
 			// interface type (i.e., embed.IsInterface()), then we could
@@ -2918,6 +2967,21 @@ impl Reader {
 		base.assertfAt(!recv.hasShape() || recv.isInterface(), pos, "shaped receiver %v", recv);
 		val fn_ = typecheck.newMethodExpr(pos, recv, sym);
 		return fn_, fn_, nil;
+	}
+
+	// ownReceiver returns recv, the receiver of a method of a type parameter
+	// that is found in the dictionary, with the word there that says
+	// whether the type argument is a pointer *T and the method takes a T.
+	// The method is then that of *T, which loads the T when it is called.
+	// But x.m loads it where it is written, so if anything may happen until
+	// the call, recv has to point to a copy.
+	fn ownReceiver(&self, pos: src.XPos, recv: ir.Node, word: int) ir.Node {
+		if word < 0 || !recv.Type().isPtr() {
+			return recv;
+		}
+		val ptr = typecheck.expr(ir.newConvExpr(pos, ir.oconvnop, types.types[types.tunsafeptr], recv));
+		val own = typecheck.call(pos, typecheck.lookupRuntime("ownReceiver"), List<ir.Node>([self.rttiWord(pos, word), ptr]), false);
+		return typecheck.expr(ir.newConvExpr(pos, ir.oconvnop, recv.Type(), own));
 	}
 
 	fn multiExpr(&self) List<ir.Node> {
@@ -3755,10 +3819,18 @@ impl ReaderDict {
 		return 0;
 	}
 
+	// typeParamReceiversOffset returns the offset of the runtime
+	// dictionary's section that says how those methods take their
+	// receivers, in words: for each the type T if the type argument is *T
+	// and the method takes a T, and 0 for any other. See ownReceiver.
+	fn typeParamReceiversOffset(&self) int {
+		return self.typeParamMethodExprsOffset() + len(self.typeParamMethodExprs);
+	}
+
 	// subdictsOffset returns the offset of the runtime dictionary's
 	// subdictionary section, in words.
 	fn subdictsOffset(&self) int {
-		return self.typeParamMethodExprsOffset() + len(self.typeParamMethodExprs);
+		return self.typeParamReceiversOffset() + len(self.typeParamMethodExprs);
 	}
 
 	// rtypesOffset returns the offset of the runtime dictionary's rtypes
@@ -3952,6 +4024,15 @@ fn syntheticSig(sig: *types.Type) (params: List<*types.Field>, results: List<*ty
 	};
 
 	return clone_(sig.params()), clone_(sig.results());
+}
+
+// mayWrite reports whether evaluating n runs code that may write to memory,
+// as Writes of package walk asks of what it has ordered.
+fn mayWrite(n: ir.Node) bool {
+	return ir.any(n, x => match x.op() {
+		ir.ocall | ir.ocallfunc | ir.ocallinter | ir.ocallmeth | ir.oappend | ir.ocopy | ir.oclear | ir.odelete | ir.orecv | ir.orecover | ir.oas | ir.oas2 | ir.oasop => true,
+		_ => false,
+	});
 }
 
 // shapedMethodExpr creates an OMETHEXPR for obj using sym.

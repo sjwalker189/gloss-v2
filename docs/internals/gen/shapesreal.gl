@@ -1,0 +1,328 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// Generic code by the pages of 3.21 and 3.22, and by the compiler: the
+// instances of a package and their bodies, who compiles them, the words of
+// the dictionaries, and the wrappers of methods. The pages' pseudocode runs
+// as that of 3.18 to 3.20 does (reading.gl); the compiler's side is read
+// from one run of glossc -l -W=2 -S.
+
+import std.fmt;
+import std.fs;
+import std.text;
+
+// A ShapesrealPackage is what matters of a package, from either side.
+struct ShapesrealPackage {
+	trees: Map<string, List<string>> = {}, // the functions whose bodies are read, by name
+	instances: List<string> = [], // those that are instances, by the names for the linker; only from the pages
+	kinds: Map<string, string> = {}, // the instances, by these names: shared, door or single; and ", others'"; only from the pages
+	compiled: Map<string, bool> = {}, // the functions that get code, by the names for the linker
+	tables: Map<string, List<string>> = {}, // the words of each dictionary, "0" for none
+	wrappers: Map<string, List<string>> = {}, // the wrappers of methods, by name
+	marks: Map<string, string> = {}, // the marks of each function: Dupok, Needctxt, Wrapper
+	order: List<string> = [], // the wrappers as they stand one behind the other
+	counted: string = "", // how many instances there are, and how many are others'
+}
+
+// shapesrealFlags are those that every run of glossc has here.
+const shapesrealFlags = ["-l", "-W=2", "-S", "-d=shareinsts=2"];
+
+// shapesrealOfGlossc reads what glossc has printed.
+fn shapesrealOfGlossc(out: string) ShapesrealPackage {
+	var p = ShapesrealPackage();
+	val early = shapesrealDumps(out, "before devirtualize-and-inline ");
+	val outside = Map<string, bool>({}); // functions without a body: assembly and the like
+	for d in early {
+		if d.1 == " <nil>" {
+			outside[d.0] = true;
+			continue;
+		}
+		p.trees[d.0] = [...p.trees.get(d.0).unwrap([]), d.1];
+	}
+	val counted = regexOf(`(?m)^\S+: (\d+) instances, (\d+) of them an imported package's$`).find(out);
+	p.counted = counted.map(m => m.groupAt(1).unwrap("") + " " + m.groupAt(2).unwrap("")).unwrap("0 0");
+	for d in shapesrealDumps(out, "before escape ") {
+		// (A later step makes functions of the same name, that call one ABI from another.)
+		if !outside[d.0] && !d.0.startsWith("type..") && !shapesrealHead(d.1).contains(" ABIWrapper ") {
+			p.marks[d.0] = text.join(regexOf(` (Dupok|Needctxt|Wrapper)\b`).findAll(shapesrealHead(d.1)).map(m => m.groupAt(1).unwrap("")).collect(), " ");
+		}
+		if p.trees.get(d.0).isNone() && !outside[d.0] && !d.0.startsWith("type..") {
+			val head, body = shapesrealBody(d.1);
+			p.order.push(d.0);
+			p.wrappers[d.0] = [...p.wrappers.get(d.0).unwrap([]), (if regexOf(` Wrapper `).find(head).isSome() { "" } else { "a jump\n" }) + body.replace("CALLFUNC NoInline ", "CALLFUNC ").replace("CALLINTER NoInline ", "CALLINTER ").replace(" IsDDD NoInline ", " IsDDD ")]; // (inlining has marked the call of a jump)
+		}
+	}
+	val head = regexOf(`^(\S.*) (STEXT|SRODATA) (?:.* )?size=(\d+)`);
+	var table = "";
+	for l in out.split("\n") {
+		if l == "" || l[0] == ' ' || l[0] == '.' {
+			table = "";
+			continue;
+		}
+		if l[0] == '\t' {
+			if table != "" {
+				if val Some(m) = regexOf(`^\trel (\d+)\+8 t=R_ADDR (.*)\+0$`).find(l) {
+					p.tables[table][int.parse(m.groupAt(1).unwrap("")).unwrap(0) / 8] = m.groupAt(2).unwrap("");
+				}
+			}
+			continue;
+		}
+		table = "";
+		if val Some(m) = head.find(l) {
+			val name = m.groupAt(1).unwrap("");
+			if m.groupAt(2) == Some("STEXT") {
+				if !name.cutLast(".").map(x => outside[x.1] && !x.0.contains("(")).unwrap(false) {
+					p.compiled[name] = true;
+				}
+			} else if name.contains("..dict.") {
+				table = name;
+				var words: List<string> = [];
+				for _ in int.parse(m.groupAt(3).unwrap("")).unwrap(0) / 8 {
+					words.push("0");
+				}
+				p.tables[name] = words;
+			}
+		}
+	}
+	return p;
+}
+
+// shapesrealDumps are the dumps under a title: a function's name and its lines.
+fn shapesrealDumps(out: string, title: string) List<(string, string)> {
+	var all: List<(string, string)> = [];
+	for part in ("\n" + out).split("\n" + title).skip(1) {
+		val head, rest = part.cut("\n").unwrap((part, ""));
+		val name = head.trimSuffix(" <nil>");
+		var body = List<string>([if name != head { " <nil>" } else { "" }]);
+		for l in rest.split("\n") {
+			if !l.startsWith(".   ") {
+				break;
+			}
+			body.push(l);
+		}
+		all.push((name, text.join(body, "\n")));
+	}
+	return all;
+}
+
+// shapesrealBody takes the line of the function and its body out of a dump that
+// has the whole function, and puts the body where a dump of it alone has it.
+fn shapesrealBody(dump: string) (string, string) {
+	val ls = dump.split("\n").collect();
+	val from = ls.findIndex(l => l == ".   DCLFUNC-body").unwrap(len(ls));
+	var out = [""];
+	for l in ls[min(len(ls), from + 1):] {
+		if !l.startsWith(".   .   ") {
+			break;
+		}
+		out.push(l[4:]);
+	}
+	return ls.get(1).unwrap(""), text.join(out, "\n");
+}
+
+// shapesrealOfPages runs the pages' steps on a package. compiled is empty for
+// one that glossc does not finish.
+fn shapesrealOfPages(root: string, program: *ReadingreadProgram, unit: ReadingCase, without: int = -1, most: int = 0) Result<(ShapesrealPackage, *ReadingRun), string> {
+	val run, funcs = readingcaseReader(root, program, unit, None, without, most)?;
+	_ = run.ask("makeWrappers", [])?;
+	val local = run.world.package(unit.path);
+	var p = ShapesrealPackage();
+	val name = (f: *ReadingrunRec) => f.rec("nname").andThen(n => n.rec("sym")).map(s => match run.world.host(run, "linkName", [Rec(s)]) {
+		Text(t) => t,
+		_ => "",
+	}).unwrap("");
+	val instances = run.world.now.items("instances").map(v => match v {
+		Text(t) => t,
+		_ => "",
+	}).collect();
+	val marksOf = (f: *ReadingrunRec) => text.join([("dupok", "Dupok"), ("needctxt", "Needctxt"), ("wrapper", "Wrapper")].filter(m => f.yes(m.0)).map(m => m.1), " ");
+	p.counted = `${len(instances)} ${funcs.count(f => f.yes("others"))}`;
+	for f in funcs {
+		p.marks[readingdumpTitle(local, f)] = marksOf(f);
+		if len(f.items("body")) == 0 {
+			continue;
+		}
+		val title = readingdumpTitle(local, f);
+		p.trees[title] = [...p.trees.get(title).unwrap([]), readingdumpText(run, f).trimEnd()];
+		val s = f.rec("nname").andThen(n => n.rec("sym"));
+		if instances.contains(s.andThen(s => s.rec("pkg")).map(p => p.text("path")).unwrap("") + "\x00" + s.map(s => s.text("name")).unwrap("")) {
+			p.instances.push(name(f));
+			val kind = if s.map(s => s.text("name")).unwrap("").contains("go.shape.") { "shared" } else if f.yes("wrapper") { "door" } else { "single" };
+			p.kinds[name(f)] = kind + if f.yes("others") { ", others'" } else { "" };
+		}
+		if s.map(s => s.text("name")) != Some("_") {
+			p.compiled[name(f)] = true;
+		}
+	}
+	// What another package has compiled, with the closures in it; and the
+	// two functions of the prelude whose calls a later step replaces.
+	val gone = funcs.filter(f => f.yes("others")).map(f => name(f)).collect();
+	for k in p.compiled.keys().collect() {
+		if shapesrealLater(k) || gone.any(g => k.startsWith(g) && (len(k) == len(g) || k[len(g)] == '.')) {
+			delete(p.compiled, k);
+		}
+	}
+	for t in run.world.now.items("tables") {
+		if val Rec(t) = t {
+			val at = match run.world.host(run, "linkName", [t.get("sym").unwrap(Absent)]) {
+				Text(s) => s,
+				_ => "",
+			};
+			p.tables[at] = t.items("words").map(w => match w {
+				Text(s) => s,
+				_ => "0",
+			}).collect();
+		}
+	}
+	for v in run.world.now.items("wrappers") {
+		if val Rec(f) = v {
+			val title = readingdumpTitle(local, f);
+			p.marks[title] = marksOf(f);
+			p.order.push(title);
+			p.wrappers[title] = [...p.wrappers.get(title).unwrap([]), (if f.yes("wrapper") { "" } else { "a jump\n" }) + readingdumpText(run, f).trimEnd()];
+			p.compiled[name(f)] = true;
+		}
+	}
+	if run.wrong != "" {
+		return Err(run.wrong);
+	}
+	return Ok((p, run));
+}
+
+// A ShapesrealGiven is a package for both sides. ended is whether glossc came to
+// the end: one that stops with an error has printed the trees and no more.
+struct ShapesrealGiven {
+	name: string,
+	unit: ReadingCase,
+	want: ShapesrealPackage,
+	ended: bool,
+}
+
+// shapesrealGive compiles a package. The package may be one of the library, which
+// glossc cannot finish without the names that its assembly defines.
+fn shapesrealGive(s: *Site, name: string, path: string, files: List<string>, dir: string, cfg: string, std: bool, mayFail: bool = false, machine: string = readingMachine) Result<ShapesrealGiven, string> {
+	val into = fs.join(s.lab.dir, "shapes-" + name.replace("/", "-"));
+	fs.mkdir(into).mapErr(e => e.error())?;
+	val at = fs.join(into, "importcfg");
+	fs.write(at, cfg).mapErr(e => e.error())?;
+	val flags = [...(if std { ["-std"] } else { [] }), ...shapesrealFlags, ...files.map(f => fs.base(f)).collect()];
+	val c = s.lab.compiler(dir, machine, path, "", at, fs.join(into, "x.a"), flags).mergeOutput();
+	val out = (if mayFail { c.allowFailure() } else { c }).run().mapErr(e => `compiling ${name}: ${failure(e)}`)?;
+	_ = fs.remove(into, true);
+	return shapesrealGiven(name, path, files, dir, cfg, out.stdout);
+}
+
+fn shapesrealGiven(name: string, path: string, files: List<string>, dir: string, cfg: string, out: string) Result<ShapesrealGiven, string> {
+	val first = files.first().okOr("no files")?;
+	val src = fs.readText(first).mapErr(e => e.error())?;
+	val called = regexOf(`(?m)^package (\w+);`).find(src).andThen(m => m.groupAt(1)).unwrap("main");
+	val want = shapesrealOfGlossc(out);
+	return Ok(ShapesrealGiven(name: name, unit: readingCase(path, called, files, dir, cfg)?, want: want, ended: len(want.compiled) > 0));
+}
+
+struct ShapesrealSame {
+	wrong: List<string>,
+	have: ShapesrealPackage,
+	yes: List<int>,
+	no: List<int>,
+	steps: int,
+}
+
+// shapesrealCompare holds the pages to glossc in everything.
+fn shapesrealCompare(root: string, program: *ReadingreadProgram, g: ShapesrealGiven, without: int = -1, most: int = 0) ShapesrealSame {
+	val have, run = match shapesrealOfPages(root, program, g.unit, without, most) {
+		Ok(x) => x,
+		Err(e) => return ShapesrealSame(wrong: [`${g.name}: ${e}`], have: ShapesrealPackage(), yes: program.ids.map(_ => 0).collect(), no: program.ids.map(_ => 0).collect(), steps: 0),
+	};
+	var wrong = shapesrealDiffer("function", have.trees, g.want.trees);
+	if g.ended {
+		wrong.push(...shapesrealDiffer("dictionary", have.tables, g.want.tables));
+		wrong.push(...shapesrealDiffer("wrapper", have.wrappers, g.want.wrappers));
+		if have.counted != g.want.counted {
+			wrong.push(`the instances and how many of them are others' are by the pages ${have.counted}, and by glossc ${g.want.counted}`);
+		}
+		for k, m in g.want.marks {
+			match have.marks.get(k) {
+				Some(h) if h == m => {},
+				Some(h) => wrong.push(`${k} has by the pages the marks "${h}", and by glossc "${m}"`),
+				None => wrong.push(`${k} has by glossc the marks "${m}", and by the pages there is no such function`),
+			}
+		}
+		for k, h in have.marks {
+			// (One without a body is written in assembly.)
+			if g.want.marks.get(k).isNone() && have.trees.get(k).isSome() && !shapesrealLater(k) {
+				wrong.push(`${k} has by the pages the marks "${h}", and glossc says nothing of it`);
+			}
+		}
+		if text.join(have.order, "\n") != text.join(g.want.order, "\n") {
+			var i = 0;
+			for i < len(have.order) && have.order.get(i) == g.want.order.get(i) {
+				i++;
+			}
+			wrong.push(`the order of the wrappers: number ${i} is by the pages ${have.order.get(i).unwrap("none")}, and by glossc ${g.want.order.get(i).unwrap("none")}`);
+		}
+		for k in have.compiled.keys().collect().sortedBy((a, b) => text.compare(a, b)) {
+			if !g.want.compiled[k] {
+				wrong.push(`${k} is compiled by the pages, and not by glossc`);
+			}
+		}
+		for k in g.want.compiled.keys().collect().sortedBy((a, b) => text.compare(a, b)) {
+			if !have.compiled[k] && !k.startsWith("type:.") && !shapesrealLater(k) {
+				wrong.push(`${k} is compiled by glossc, and not by the pages`);
+			}
+		}
+	}
+	return ShapesrealSame(wrong: wrong.map(w => g.name + ": " + w).collect(), have: have, yes: run.yes, no: run.no, steps: run.steps);
+}
+
+// shapesrealLater is whether a function is one of the prelude that a later
+// step makes or takes away: glossc prints its tree, and nothing after it.
+fn shapesrealLater(name: string) bool { return name.trimPrefix("gloss/").startsWith("prelude.Gloss_clone[") || name.trimPrefix("gloss/").startsWith("prelude.Gloss_cmp["); }
+
+// shapesrealDiffer compares two maps from names to lines.
+fn shapesrealDiffer(what: string, have: Map<string, List<string>>, want: Map<string, List<string>>) List<string> {
+	var wrong: List<string> = [];
+	for k in have.keys().collect().sortedBy((a, b) => text.compare(a, b)) {
+		val a = have[k];
+		if want.get(k).isNone() {
+			wrong.push(`the ${what} ${k} is made by the pages, and not by glossc`);
+			continue;
+		}
+		var b = want[k].concat();
+		if what == "dictionary" {
+			if text.join(a, "\n") != text.join(b, "\n") {
+				wrong.push(`the ${what} ${k} is by the pages ${a}, and by glossc ${b}`);
+			}
+			continue;
+		}
+		for t in a {
+			if val Some(i) = b.indexOf(t) {
+				b = b[:i].concat(b[i + 1:]);
+				continue;
+			}
+			val x, y = (t.split("\n").collect(), b.first().unwrap("").split("\n").collect());
+			for i in max(len(x), len(y)) {
+				if x.get(i) != y.get(i) {
+					wrong.push(`the ${what} ${k}: line ${i} is by the pages "${x.get(i).unwrap("").trim()}", and by glossc "${y.get(i).unwrap("").trim()}"`);
+					break;
+				}
+			}
+		}
+	}
+	for k in want.keys().collect().sortedBy((a, b) => text.compare(a, b)) {
+		if len(have.get(k).unwrap([])) < len(want[k]) && !k.startsWith("type..") && have.get(k).isNone() {
+			wrong.push(`the ${what} ${k} is made by glossc, and not by the pages`);
+		}
+	}
+	return wrong;
+}
+
+// shapesrealHead is the line of a dump with the marks of the function, without
+// its type, in which any word may stand.
+fn shapesrealHead(dump: string) string {
+	val l = dump.split("\n").collect().get(1).unwrap("");
+	return l.cut(" FUNC-").map(x => x.0).unwrap(l);
+}

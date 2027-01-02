@@ -436,3 +436,8 @@ is held to is in the last column.
 | `resolvepage-order` | fence | a package, and the order in which its types are worked out | the steps, whose result has to be the checker's |
 | `resolvepage-walk` | fence | a package, and the questions of the walk over what types hold | the steps, whose result has to be the checker's |
 | `resolvepage-given` | fence | a package, and the graph of its type parameters | the steps, whose result has to be the checker's |
+| `shapes-shared` | check | the constraint of a `T`, two arguments for it, whether they have one body, and the shape of the first | the instances that `glossc -W=2` prints for a function that is called with both |
+| `shapes-methods` | check | the type of a receiver, a method, and the symbol of its function | the functions that `glossc -S` compiles for the programs in `running/shapes` |
+| `shapes-words` | check | words that the pseudocode of 3.21 takes from elsewhere | the pseudocode, as for `reading-words` |
+| `wrappers-frames` | check | the calls that `running/recovers.gl` defers, the functions on the stack with and without the mark `Wrapper`, and whether a panic is stopped | the marks in the dump of `glossc -W=2`, and what the program prints |
+| `wrappers-words` | check | words that the pseudocode of 3.22 takes from elsewhere | the pseudocode, as for `reading-words` |

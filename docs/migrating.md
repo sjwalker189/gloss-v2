@@ -1319,3 +1319,10 @@ is refused.
 - **The default values of a method `_` of an interface**, and of the methods
   of an `interface _`, are checked as those of any other are: `interface I {
   fn _(self, n: int = "x"); }` compiled.
+- **A `T` limited to `int | string` is no `int | string`.** It stands for the
+  one or the other, and a value of type `T` was taken for the union, which
+  stopped the compiler. `val u: int | string = x;`, `U(x)` and a return of
+  `x` as the union are errors now: go through `any`, `match typeof(x)`. The
+  other way was accepted too: an `int` can't be returned, or assigned, as
+  such a `T`, which may be `string`. Return an `int`, or take the value as a
+  `T`.

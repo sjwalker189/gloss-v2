@@ -477,7 +477,7 @@ Each statement and expression code to its nodes; conversions, temporaries, closu
 *After:* 3.19  
 *Sources:* `compiler/lib/backend/noder/reader.gl`
 
-**3.21 Generics: dictionaries, shapes, single instances** (required, L, 1 page)  
+**3.21 Generics: dictionaries, shapes, single instances** (required, L, 5 pages)  
 What a dictionary holds and its layout; which types share a shape; Gloss's rule for compiling an instance for its real arguments; constant parameters; symbol names; instances shared between packages.  
 *Required or optional:* Some way to make instances is required; the last two rules save time and size.  
 *Test:* Instance symbols in the object file.  
