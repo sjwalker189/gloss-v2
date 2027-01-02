@@ -49,6 +49,9 @@ for a in "$@"; do
 		;;
 	esac
 done
+# (The generator and what it starts would take 16 GB of a machine that has
+# 48: the collector is asked to run sooner.)
+export GLOSS_MEMLIMIT=${GLOSS_MEMLIMIT:-3GiB}
 cd "$root/docs/internals"
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
