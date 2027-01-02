@@ -20,7 +20,7 @@ The checker has [matched arguments and parameters](../callsch/arguments.md) and 
 | `params`, `results`, `variadic` | a signature | its parameters (`name`, `type`, `default`), the types of its results, and whether the last parameter takes the rest. `results` of a call is there if it has several |
 | `several` | a call | whether its only argument is a call with several results |
 | `extends`, `how` | a callee | the extension method that it finds: `instance` or `symbol`, the type of its receiver, and whether that is the "address" or the "dereference" of what is there |
-| `ofInstance`, `wraps` | a callee | whether it selects from a type with type arguments; whether it is `Some`, `Ok` or `Err` of the prelude |
+| `ofInstance`, `wraps` | a callee | whether it selects from a type with type arguments, as `p.m` or as `Pack<int>.m`; whether it is `Some`, `Ok` or `Err` of the prelude |
 | `wantsPointer` | a method | whether its receiver is a pointer. Its `type` is that of the value it is called on, `args` are its own type arguments |
 | `function` | a method | its full name, if it has type parameters of its own |
 | `converts`, `builtin`, `asAny`, `embeds` | a call | whether `T(x)` converts to a struct; the name of the built-in function; whether that has `<any>` behind it; the text of a file that `#embed` names |
