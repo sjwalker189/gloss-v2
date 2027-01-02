@@ -33,7 +33,7 @@ All that stands somewhere goes through `conv`: arguments, sides of an assignment
 | `object`, `instance` | what a name stands for; and the function with its type arguments, if it is generic. `Some` and `Option<int>.Some` as values have both a `variant` and an `instance` |
 | `isNil`, `hasPlace` | whether it is the word `nil`; whether `&` can take its address |
 | `asks` | the type, or the type and field, of a question that the back end answers: the size, the alignment, the offset of a field, whether there is no zero value |
-| `inner`, `base`, `left`, `right`, `rightWider` | what is in the parentheses; what is before the dot, the bracket or the type arguments (`none` if the parser has read `c.f<T>` as a type: then there is an `instance`); the operands of `+`; and whether the right one's type takes values of the left one's |
+| `inner`, `base`, `left`, `right`, `rightWider` | what is in the parentheses; what is before the dot, the bracket or the type arguments (`none` for `.Some(5)`, where nothing is before the dot, and if the parser has read `c.f<T>` as a type: then there is an `instance`); the operands of `+`; and whether the right one's type takes values of the left one's |
 | `low`, `high`, `limit` | the bounds of `a[low:high]`, or `none` |
 | `elements`, `entries`, `spread` | the values of a list; the pairs of `{...}`; whether one has `...` before it |
 | `keyPos`, `field`, `at` | of an entry of `{...}`: the place of its key, the number of its field, and its own place |

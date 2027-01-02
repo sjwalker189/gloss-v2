@@ -1,0 +1,623 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// The functions of a package as text, between two steps of the back end (the
+// page "A package as text" has the form). This file is compiled as a part of
+// the compiler's package gc: see gen/escapelive.gl.
+
+package gc;
+
+import std.internal.strings;
+
+import compiler.backend.base;
+import compiler.backend.ir;
+import compiler.backend.types;
+import compiler.internal.fmt;
+import compiler.internal.go.constant;
+import compiler.internal.src;
+
+struct EscapeNames {
+	of: Map<*ir.Name, int>,
+	next: int,
+}
+
+struct EscapeText {
+	out: List<string>,
+	types: List<*types.Type>,
+	links: Map<string, int>,
+	funcs: Map<*ir.Name, int>, // the functions that somebody names, by number
+	outside: List<*ir.Name>, // those that are not of the package
+	names: Map<*ir.Func, *EscapeNames>,
+	places: Map<int, src.XPos>, // a position of each place
+	defines: Map<ir.Node, List<*ir.Name>>, // what a statement defines
+	lost: Map<*ir.Name, bool>, // the names whose definition is in no tree
+	declared: Map<*ir.Func, bool>, // the functions that others have
+	slots: Map<ir.Node, int>, // the nodes whose operand a step may replace
+	fn_: *ir.Func,
+	odd: Map<string, int>, // what the form has no words for
+}
+
+fn escapeText() *EscapeText {
+	val t = &EscapeText(
+		links: make(Map<string, int>), funcs: make(Map<*ir.Name, int>), names: make(Map<*ir.Func, *EscapeNames>), places: make(Map<int, src.XPos>),
+		defines: make(Map<ir.Node, List<*ir.Name>>), slots: make(Map<ir.Node, int>), declared: make(Map<*ir.Func, bool>), odd: make(Map<string, int>),
+	);
+	t.typ(types.types[types.tint]);
+	t.typ(types.types[types.tbool]);
+	return t;
+}
+
+fn escapeQuote(s: string) string { return fmt.sprintf("%q", s); }
+
+fn escapeDeep(n: int) string {
+	var s = "";
+	for _ in n { s += "  "; }
+	return s;
+}
+
+impl EscapeText {
+	fn add(&self, s: string) { self.out = append(self.out, s); }
+
+	// typ is the number of a type: of its name in the whole program and its
+	// text, which tells a rune from an int32.
+	fn typ(&self, t: *types.Type) string {
+		if t == nil {
+			return "-";
+		}
+		val link = t.linkString() + " " + fmt.sprintf("%v", t);
+		if val i, ok = self.links[link]; ok {
+			return fmt.sprintf("t%d", i);
+		}
+		val i = len(self.types);
+		self.links[link] = i;
+		self.types = append(self.types, t);
+		return fmt.sprintf("t%d", i);
+	}
+
+	fn typeList(&self, fs: List<*types.Field>) string {
+		var s = "[";
+		for i, f in fs {
+			if i > 0 { s += " "; }
+			s += self.typ(f.Type);
+		}
+		return s + "]";
+	}
+
+	// describe writes the types that it has not written yet.
+	fn describe(&self) {
+		for var i = 0; i < len(self.types); i++ {
+			val t = self.types[i];
+			var s = fmt.sprintf("type t%d ", i) + (match t.kind() {
+				types.tunsafeptr => "RAWPTR",
+				types.tinter => "INTER",
+				types.tstruct => if t.isFuncArgStruct() { "RESULTS" } else { "STRUCT" },
+				_ => t.kind().string(),
+			});
+			val sized = !(t.isStruct() && t.isFuncArgStruct()) && t.kind() != types.tfunc && t.kind() != types.tforw && t.kind() != types.tresults && !t.isUntyped() && t.kind() != types.tblank && t.kind() != types.tnil;
+			if sized {
+				types.calcSize(t);
+				s += fmt.sprintf(" size %d align %d", t.size(), t.alignment());
+				if t.hasPointers() { s += " pointers"; }
+				if types.isDirectIface(t) { s += " direct"; }
+			}
+			if t.kind() == types.tfunc { s += " size 8 align 8 pointers direct"; }
+			if t.notInHeap() { s += " outside"; }
+			if t.isUntyped() { s += " untyped"; }
+			match t.kind() {
+				types.tptr | types.tslice | types.tarray => s += " elem " + self.typ(t.elem()),
+				types.tfunc => {
+					if val r = t.recv(); r != nil { s += " recv " + self.typ(r.Type); }
+					s += " params " + self.typeList(t.params()) + " results " + self.typeList(t.results());
+				}
+				_ => {},
+			}
+			self.add(s + " " + escapeQuote(fmt.sprintf("%v", t)));
+		}
+	}
+
+	fn pos(&self, p: src.XPos) string {
+		if !p.isKnown() {
+			return "(?)";
+		}
+		self.places[int(p.fileIndex())] = p;
+		val q = base.ctxt.posTable.pos(p);
+		return fmt.sprintf("(%d:%d:%d)", int(p.fileIndex()), q.line(), q.col());
+	}
+
+	// describePlaces writes what the numbers before the lines stand for: a
+	// file, and for the body of an inlined call the place of the call.
+	fn describePlaces(&self) {
+		var most = 0;
+		for k, _ in self.places { most = max(most, k); }
+		for i in most + 1 {
+			val p, ok = self.places[i];
+			if !ok { continue; }
+			val b = base.ctxt.posTable.pos(p).base();
+			var s = fmt.sprintf("place %d %q", i, b.filename());
+			if b.inliningIndex() >= 0 { s += fmt.sprintf(" in %q", base.fmtPos(p)); }
+			self.add(s);
+		}
+	}
+
+	fn namesOf(&self, f: *ir.Func) *EscapeNames {
+		if val x = self.names[f]; x != nil {
+			return x;
+		}
+		val x = &EscapeNames(of: make(Map<*ir.Name, int>));
+		self.names[f] = x;
+		return x;
+	}
+
+	// number is the number of a function's name. One that is new gets the next.
+	fn number(&self, f: *ir.Func, n: *ir.Name) int {
+		val x = self.namesOf(f);
+		if val i, ok = x.of[n]; ok {
+			return i;
+		}
+		x.of[n] = x.next;
+		x.next++;
+		return x.next - 1;
+	}
+
+	fn func_(&self, n: *ir.Name) string {
+		if val i, ok = self.funcs[n]; ok {
+			return fmt.sprintf("f%d", i);
+		}
+		val i = len(self.funcs);
+		self.funcs[n] = i;
+		self.outside = append(self.outside, n);
+		return fmt.sprintf("f%d", i);
+	}
+
+	// begin numbers the functions and their names, and finds the statement
+	// that defines each variable.
+	fn begin(&self, fns: List<*ir.Func>) {
+		for f in fns {
+			val i = len(self.funcs);
+			self.funcs[f.nname] = i;
+		}
+		self.look(fns);
+	}
+
+	fn look(&self, fns: List<*ir.Func>) {
+		self.defines = make(Map<ir.Node, List<*ir.Name>>);
+		self.lost = make(Map<*ir.Name, bool>);
+		for f in fns {
+			for n in f.dcl {
+				self.number(f, n);
+				if n.defn != nil {
+					self.defines[n.defn] = append(self.defines[n.defn], n);
+					self.lost[n] = true;
+				}
+			}
+			for n in f.closureVars { self.number(f, n); }
+		}
+		for f in fns {
+			ir.visit(f, fn(n: ir.Node) {
+				if val l, ok = self.defines[n]; ok { for x in l { self.lost[x] = false; } }
+				if val c, ok = n.(*ir.ConvExpr); ok && c.op() == ir.oconviface && c.x.op() != ir.oliteral && !c.x.Type().isInterface() || n.op() == ir.omakeslice && (*escapeSlot(n)).op() != ir.oliteral {
+					if val _, ok = self.slots[n]; !ok {
+						self.slots[n] = len(self.slots) + 1;
+					}
+				}
+			});
+		}
+	}
+
+	fn funcText(&self, f: *ir.Func) {
+		self.fn_ = f;
+		var s = "func " + self.func_(f.nname) + " " + escapeQuote(fmt.sprintf("%v", f)) + " " + self.typ(f.Type()) + " " + self.pos(f.pos());
+		if f.oClosure != nil { s += " closure"; }
+		if f.closureParent != nil { s += " in " + self.func_(f.closureParent.nname); }
+		s += escapeFuncWords(f.pragma);
+		if f.wrapper() { s += " wrapper"; }
+		if f.dupok() { s += " dupok"; }
+		if f.isPackageInit() { s += " init"; }
+		if len(f.body) == 0 { s += " nobody"; }
+		if self.declared[f] { s += " declared"; }
+		self.add(s);
+		// In the order of the numbers: a step's own names come last.
+		val x = self.namesOf(f);
+		val byNumber = make(List<*ir.Name>, x.next);
+		for n in f.dcl { byNumber[self.number(f, n)] = n; }
+		for n in f.closureVars { byNumber[self.number(f, n)] = n; }
+		for i, n in byNumber {
+			if n != nil { self.name(i, n); }
+		}
+		var order = "dcl";
+		for n in f.dcl { order += fmt.sprintf(" n%d", self.number(f, n)); }
+		self.add(order);
+		val t = f.Type();
+		for p in t.recvParams() { self.formal("param", f, p); }
+		for p in t.results() { self.formal("result", f, p); }
+		self.add("body");
+		self.nodes("-", f.body, 1);
+		self.add("end");
+	}
+
+	fn formal(&self, what: string, f: *ir.Func, p: *types.Field) {
+		var s = what + " ";
+		s += if p.nname == nil { "-" } else { fmt.sprintf("n%d", self.number(f, p.nname.(*ir.Name))) };
+		s += " " + self.typ(p.Type) + " " + self.pos(p.pos);
+		if p.sym == nil { s += " unnamed"; }
+		if p.sym != nil && p.sym.isBlank() { s += " blank"; }
+		if p.isDDD() { s += " variadic"; }
+		if p.note != "" { s += " note " + escapeQuote(p.note); }
+		self.add(s);
+	}
+
+	fn name(&self, i: int, n: *ir.Name) {
+		var s = fmt.sprintf("name n%d ", i) + escapeQuote(n.sym().name) + " " + self.typ(n.Type()) + " " + (match n.class {
+			ir.pparam => "param",
+			ir.pparamout => "result",
+			ir.pauto => "auto",
+			ir.pautoheap => "captive",
+			_ => "?",
+		}) + " " + self.pos(n.pos());
+		if n.class == ir.pautoheap {
+			val c = n.canonical();
+			s += " of " + (if c.curfn == nil { "- " + self.typ(c.Type()) } else { self.func_(c.curfn.nname) + fmt.sprintf(" n%d", self.number(c.curfn, c)) });
+		}
+		if val x = fmt.sprintf("%v", n); x != n.sym().name { s += " as " + escapeQuote(x); }
+		if n.sym().isBlank() { s += " blank"; }
+		if n.addrtaken() { s += " taken"; }
+		if n.autoTemp() { s += " temp"; }
+		if self.lost[n] { s += " lost"; }
+		if n.class != ir.pautoheap && n.byval() { s += " byval"; }
+		s += escapeEsc(n.esc());
+		self.add(s);
+	}
+
+	fn nodes(&self, slot: string, l: ir.Nodes, deep: int) {
+		for n in l { self.node(slot, n, deep); }
+	}
+
+	fn list(&self, field: string, l: ir.Nodes, deep: int) {
+		var some = false;
+		for n in l { some = some || n != nil && n.op() != ir.otype; }
+		if some {
+			self.add(escapeDeep(deep) + field + ":");
+			self.nodes("-", l, deep + 1);
+		}
+	}
+
+	fn node(&self, slot: string, n: ir.Node, deep: int) {
+		if n == nil || n.op() == ir.otype {
+			return; // (A type under a node is no part of the form.)
+		}
+		val start = escapeDeep(deep) + slot + " ";
+		if n.op() == ir.oname {
+			self.add(start + self.nameUse(n.(*ir.Name)));
+			return;
+		}
+		var s = start + n.op().string();
+		if n.Type() != nil { s += " " + self.typ(n.Type()); }
+		s += " " + self.pos(n.pos()) + self.words(n) + escapeEsc(n.esc());
+		if escapeTransient(n) { s += " transient"; }
+		if val l = self.defines[n]; len(l) > 0 {
+			s += " defines [";
+			for i, x in l {
+				s += (if i > 0 { " " } else { "" }) + self.nameOf(x);
+			}
+			s += "]";
+		}
+		self.add(s);
+		self.list("init", n.init(), deep + 1);
+		self.parts(n, deep + 1);
+	}
+
+	// nameOf is a name of any function.
+	fn nameOf(&self, x: *ir.Name) string {
+		val i = self.number(x.curfn, x);
+		return if x.curfn == self.fn_ { fmt.sprintf("n%d", i) } else { self.func_(x.curfn.nname) + fmt.sprintf(":n%d", i) };
+	}
+
+	fn nameUse(&self, x: *ir.Name) string {
+		if x.class == ir.pfunc { return "NAME " + self.func_(x); }
+		if val i, ok = self.namesOf(self.fn_).of[x]; ok { return fmt.sprintf("NAME n%d", i); }
+		if x.sym().isBlank() { return "NAME blank " + self.typ(x.Type()); }
+		if x.class == ir.pextern { return "NAME global " + escapeQuote(fmt.sprintf("%v", x)) + " " + self.typ(x.Type()); }
+		return "NAME " + self.nameOf(x);
+	}
+
+	fn method(&self, n: *ir.SelectorExpr) string {
+		if val x = ir.methodExprName(n); x != nil { return " method " + self.func_(x); }
+		return " method -";
+	}
+
+	fn label(&self, s: *types.Sym) string { return if s == nil { "" } else if s.isBlank() { " blank" } else { " label " + escapeQuote(s.name) }; }
+
+	// shown is the text of an expression as a message has it. In the place of
+	// an operand that escape analysis may replace stands its number.
+	fn shown(&self, n: ir.Node) string {
+		var at: List<*ir.Node>;
+		var was: List<ir.Node>;
+		ir.visit(n, fn(m: ir.Node) {
+			if val k = self.slots[m]; k > 0 {
+				val slot = escapeSlot(m);
+				at = append(at, slot);
+				was = append(was, *slot);
+				val x = ir.newNameAt(src.NoXPos, types.localPkg.lookup(fmt.sprintf("\x01%d\x01", k)), (*slot).Type());
+				*slot = x;
+			}
+		});
+		val s = fmt.sprintf("%v", n);
+		for i, p in at { *p = was[i]; }
+		return " shown " + escapeQuote(s);
+	}
+
+	// slot is the number and the text of such an operand.
+	fn slot(&self, n: ir.Node) string {
+		val k = self.slots[n];
+		if k == 0 { return ""; }
+		val p = escapeSlot(n);
+		return fmt.sprintf(" slot %d", k) + strings.replace(self.shown(*p), " shown ", " text ", 1);
+	}
+
+	fn words(&self, n: ir.Node) string {
+		match n.op() {
+			ir.oliteral => return self.literal(n),
+			ir.oclosure => {
+				val x = n.(*ir.ClosureExpr);
+				return " " + self.func_(x.Func.nname) + (if x.isGoWrap { " gowrap" } else { "" }) + " shown \"func literal\"";
+			}
+			ir.omethexpr => return self.method(n.(*ir.SelectorExpr)),
+			ir.odotmeth => return self.method(n.(*ir.SelectorExpr)),
+			ir.omethvalue => {
+				val x = n.(*ir.SelectorExpr);
+				val m = x.selection;
+				var s = self.method(x);
+				s += fmt.sprintf(" gives %d", m.Type.numResults());
+				return s + self.shown(n);
+			}
+			ir.odot | ir.odotptr | ir.odotinter => {
+				val x = n.(*ir.SelectorExpr);
+				return " sel " + escapeQuote(x.sel.name);
+			}
+			ir.oconviface | ir.omakeslice => {
+				return self.shown(n) + self.slot(n);
+			}
+			ir.onew | ir.omakemap | ir.optrlit | ir.oslicelit | ir.omaplit | ir.orunes2STR | ir.obytes2STR | ir.ostr2RUNES | ir.ostr2BYTES | ir.ostr2BYTESTMP | ir.orunestr | ir.oaddstr => {
+				val more = if n.op() == ir.oslicelit { fmt.sprintf(" count %d", n.(*ir.CompLitExpr).len) } else { "" };
+				return more + self.shown(n);
+			}
+			ir.ocallfunc | ir.ocallinter | ir.oappend => {
+				val x = n.(*ir.CallExpr);
+				var s = "";
+				if x.isDDD { s += " spread"; }
+				if len(x.keepAlive) > 0 {
+					s += " alive [";
+					for i, v in x.keepAlive { s += (if i > 0 { " " } else { "" }) + self.nameOf(v); }
+					s += "]";
+				}
+				return s;
+			}
+			ir.oas => {
+				val x = n.(*ir.AssignStmt);
+				return (if x.def { " def" } else { "" }) + (if escapeMaySelf(x.x, x.y) { self.shown(n) } else { "" });
+			}
+			ir.oasop => {
+				val x = n.(*ir.AssignOpStmt);
+				return " by " + x.asOp.string() + (if escapeMaySelf(x.x, x.y) { self.shown(n) } else { "" });
+			}
+			ir.oas2 | ir.oas2FUNC | ir.oas2MAPR | ir.oas2DOTTYPE | ir.oas2RECV | ir.oselrecv2 => {
+				val x = n.(*ir.AssignListStmt);
+				var may = false;
+				for i, l in x.lhs { may = may || i < len(x.rhs) && escapeMaySelf(l, x.rhs[i]); }
+				return (if x.def { " def" } else { "" }) + (if may { self.shown(n) } else { "" });
+			}
+			ir.olabel => return self.label(n.(*ir.LabelStmt).label),
+			ir.ogoto | ir.obreak | ir.ocontinue => return self.label(n.(*ir.BranchStmt).label),
+			ir.ofor => {
+				val x = n.(*ir.ForStmt);
+				return self.label(x.label) + (if x.distinctVars { " distinct" } else { "" });
+			}
+			ir.orange => {
+				val x = n.(*ir.RangeStmt);
+				return self.label(x.label) + (if x.def { " def" } else { "" }) + (if x.distinctVars { " distinct" } else { "" });
+			}
+			ir.oswitch => return self.label(n.(*ir.SwitchStmt).label),
+			ir.oselect => return self.label(n.(*ir.SelectStmt).label),
+			ir.ostructkey => return "",
+			_ => return "",
+		}
+	}
+
+	fn literal(&self, n: ir.Node) string {
+		val u = n.val();
+		var s = "";
+		match u.kind() {
+			constant.int => s = " int " + u.exactString(),
+			constant.bool => s = " bool",
+			constant.string => s = " string",
+			constant.float => s = " float",
+			_ => s = " complex",
+		}
+		return s + " plain " + escapeQuote(fmt.sprintf("%v", u)) + " shown " + escapeQuote(fmt.sprintf("%v", n));
+	}
+
+	fn parts(&self, n: ir.Node, d: int) {
+		match typeof(n) {
+			*ir.AddStringExpr => self.list("list", n.list, d),
+			*ir.AddrExpr => self.node("x", n.x, d),
+			*ir.BasicLit | *ir.NilExpr | *ir.LinksymOffsetExpr | *ir.ClosureExpr => {}
+			*ir.BinaryExpr => {
+				self.node("x", n.x, d);
+				self.node("y", n.y, d);
+			}
+			*ir.CallExpr => {
+				self.node("fun", n.fun, d);
+				self.list("args", n.args, d);
+			}
+			*ir.CompLitExpr => self.list("list", n.list, d),
+			*ir.ConvExpr => self.node("x", n.x, d),
+			*ir.IndexExpr => {
+				self.node("x", n.x, d);
+				self.node("index", n.index, d);
+			}
+			*ir.KeyExpr => {
+				self.node("key", n.key, d);
+				self.node("value", n.value, d);
+			}
+			*ir.StructKeyExpr => self.node("value", n.value, d),
+			*ir.InlinedCallExpr => {
+				self.list("body", n.body, d);
+				self.list("results", n.returnVars, d);
+			}
+			*ir.LogicalExpr => {
+				self.node("x", n.x, d);
+				self.node("y", n.y, d);
+			}
+			*ir.MakeExpr => {
+				self.node("len", n.len, d);
+				self.node("cap", n.cap, d);
+			}
+			*ir.ParenExpr => self.node("x", n.x, d),
+			*ir.ResultExpr => {}
+			*ir.SelectorExpr => self.node("x", n.x, d),
+			*ir.SliceExpr => {
+				self.node("x", n.x, d);
+				self.node("low", n.low, d);
+				self.node("high", n.high, d);
+				self.node("max", n.max, d);
+			}
+			*ir.StringHeaderExpr => {
+				self.node("ptr", n.ptr, d);
+				self.node("len", n.len, d);
+			}
+			*ir.StarExpr => self.node("x", n.x, d),
+			*ir.TypeAssertExpr => self.node("x", n.x, d),
+			*ir.DynamicTypeAssertExpr => {
+				self.node("x", n.x, d);
+				self.node("source", n.srcRType, d);
+				self.node("rtype", n.rType, d);
+				self.node("itab", n.iTab, d);
+			}
+			*ir.DynamicType => {
+				self.node("rtype", n.rType, d);
+				self.node("itab", n.iTab, d);
+			}
+			*ir.UnaryExpr => {
+				self.node("x", n.x, d);
+			}
+			*ir.Decl => self.node("x", n.x, d),
+			*ir.AssignListStmt => {
+				self.list("lhs", n.lhs, d);
+				self.list("rhs", n.rhs, d);
+			}
+			*ir.AssignStmt => {
+				self.node("x", n.x, d);
+				self.node("y", n.y, d);
+			}
+			*ir.AssignOpStmt => {
+				self.node("x", n.x, d);
+				self.node("y", n.y, d);
+			}
+			*ir.BlockStmt => self.list("list", n.list, d),
+			*ir.BranchStmt | *ir.LabelStmt | *ir.InlineMarkStmt => {}
+			*ir.CaseClause => {
+				self.node("var", if n.Var == nil { nil } else { n.Var }, d);
+				self.list("list", n.list, d);
+				self.list("body", n.body, d);
+			}
+			*ir.CommClause => {
+				self.node("comm", n.comm, d);
+				self.list("body", n.body, d);
+			}
+			*ir.ForStmt => {
+				self.node("cond", n.cond, d);
+				self.node("post", n.post, d);
+				self.list("body", n.body, d);
+			}
+			*ir.GoDeferStmt => {
+				self.node("call", n.call, d);
+			}
+			*ir.IfStmt => {
+				self.node("cond", n.cond, d);
+				self.list("body", n.body, d);
+				self.list("else", n.Else, d);
+			}
+			*ir.RangeStmt => {
+				self.node("x", n.x, d);
+				self.node("key", n.key, d);
+				self.node("value", n.value, d);
+				self.list("body", n.body, d);
+			}
+			*ir.ReturnStmt => self.list("results", n.results, d),
+			*ir.SelectStmt => {
+				if len(n.cases) > 0 {
+					self.add(escapeDeep(d) + "cases:");
+					for c in n.cases { self.node("-", c, d + 1); }
+				}
+			}
+			*ir.SendStmt => {
+				self.node("chan", n.Chan, d);
+				self.node("value", n.value, d);
+			}
+			*ir.SwitchStmt => {
+				self.node("tag", n.tag, d);
+				if len(n.cases) > 0 {
+					self.add(escapeDeep(d) + "cases:");
+					for c in n.cases { self.node("-", c, d + 1); }
+				}
+			}
+			*ir.TailCallStmt => self.node("call", n.call, d),
+			*ir.TypeSwitchGuard => self.node("x", n.x, d),
+			_ => self.odd[n.op().string()]++,
+		}
+	}
+
+	// others writes the functions that are not of the package.
+	fn others(&self) {
+		for var i = 0; i < len(self.outside); i++ {
+			val n = self.outside[i];
+			val t = n.Type();
+			var s = "outside " + self.func_(n) + " " + escapeQuote(fmt.sprintf("%v", n)) + " " + self.typ(t) + " path " + escapeQuote(if n.sym().pkg == nil { "" } else { n.sym().pkg.path });
+			if n.Func != nil { s += escapeFuncWords(n.Func.pragma); }
+			s += " notes [";
+			for k, p in t.recvParams() { s += (if k > 0 { " " } else { "" }) + escapeQuote(p.note); }
+			self.add(s + "]");
+		}
+	}
+}
+
+fn escapeFuncWords(p: ir.PragmaFlag) string {
+	var s = "";
+	if p & ir.uintptrKeepAlive != 0 { s += " keepalive"; }
+	if p & ir.uintptrEscapes != 0 { s += " uintptrescapes"; }
+	if p & ir.noescape != 0 { s += " noescape"; }
+	return s;
+}
+
+fn escapeTransient(n: ir.Node) bool {
+	match typeof(n) {
+		*ir.ClosureExpr => return n.transient(),
+		*ir.SelectorExpr => return n.transient(),
+		*ir.CompLitExpr => return n.transient(),
+		_ => return false,
+	}
+}
+
+// escapeSlot is the field that escape analysis may give another value.
+fn escapeSlot(n: ir.Node) *ir.Node {
+	if val c, ok = n.(*ir.ConvExpr); ok { return &c.x; }
+	val m = n.(*ir.MakeExpr);
+	return if m.cap == nil { &m.len } else { &m.cap };
+}
+
+// escapeMaySelf: a message may have the text of this assignment.
+fn escapeMaySelf(x: ir.Node, y: ir.Node) bool {
+	if x == nil || y == nil { return false; }
+	return match x.op() {
+		ir.oderef | ir.odotptr | ir.odot | ir.oindex => x.op() == y.op() || y.op() == ir.oslice || y.op() == ir.oslice3 || y.op() == ir.oslicestr || y.op() == ir.oslicearr || y.op() == ir.oslice3ARR,
+		_ => false,
+	};
+}
+
+fn escapeEsc(e: u16) string {
+	if e == 0 { return ""; }
+	if e == ir.escHeap { return " heap"; }
+	if e == ir.escNone { return " stack"; }
+	return if e == ir.escNever { " never" } else { fmt.sprintf(" esc %d", e) };
+}

@@ -382,15 +382,15 @@ The back end has no match, ?, ??, ?. or block expressions: each becomes statemen
 *After:* 3.5  
 *Sources:* `compiler/lib/unified/{pattern,try}.gl`
 
-**3.7 Lowering match** (required, L, 1 page)  
-Parts of the subject as things that write themselves; conditions and bindings; the plain form (tests in order) and the keyed form (a switch on tag, number or string); when the last arm loses its test. area() in full.  
+**3.7 Lowering match** (required, L, 4 pages)  
+Parts of the subject as things that write themselves; conditions and bindings; the plain form (tests in order) and the keyed form (a switch on tag, number or string); when the last arm loses its test. area() in full. Guards that need statements; if val, for val and val P = v; unions, match typeof, x is T, and the copy that && needs.  
 *Required or optional:* The keyed form is an optimization.  
 *Test:* The tree of area has a switch on _tag with cases 0 and 1.  
 *After:* 3.6  
 *Sources:* `compiler/lib/unified/pattern.gl`
 
-**3.8 Loops over iterators, and generators** (required, S, 1 page)  
-The loop body as a function that answers whether to go on; break, continue, return and labels through it; a generator's body as the function an iterator is.  
+**3.8 Loops over iterators, and generators** (required, S, 2 pages)  
+The loop body as a function that answers whether to go on; break, continue, return and ? through it; a generator's body as the function an iterator is.  
 *Test:* Generator tests of compiler/tests.  
 *After:* 3.5  
 *Sources:* `compiler/lib/unified/rangefunc.gl`, `compiler/lib/check/rangefunc.gl`
@@ -490,9 +490,9 @@ Which wrappers exist, who must define each, when one is a jump, and why recover 
 *After:* 3.21  
 *Sources:* `compiler/lib/backend/noder/reader.gl`
 
-**3.23 Call graph order and single assignment** (required, S, 1 page)  
-Strongly connected components from the bottom up, with the change for closures; the oracle for "is this variable set once".  
-*Test:* Random graphs.  
+**3.23 Call graph order and single assignment** (required, S, 3 pages)  
+Strongly connected components from the bottom up, with the change for closures; the oracle for "is this variable set once"; the notation of the pseudocode of 3.23, 3.29 and 3.31, and the text form of a package on which it is run.  
+*Test:* Random graphs; the steps on packages of the tree and on random programs, against the compiler.  
 *After:* 3.15  
 *Sources:* `compiler/lib/backend/ir/{scc,reassignment}.gl`
 
@@ -543,8 +543,8 @@ Unused assignments; turning a pointer that only ever names one variable back int
 *After:* 3.25  
 *Sources:* `compiler/lib/backend/deadlocals`
 
-**3.31 Escape analysis** (required, L, 2 pages)  
-Page 1: variables as nodes and assignments as edges weighted by dereferences, for each statement and expression, loop depth, closures. Page 2: solving it, what outlives what, and the 8-byte summary of each parameter in export data.  
+**3.31 Escape analysis** (required, L, 5 pages)  
+Page 1: locations, edges weighted by dereferences, holes, and the order of the work. Page 2: loop depth, and the edges of each statement and expression. Page 3: calls, closures, method values, defer, and numbers that are addresses. Page 4: solving it, what outlives what, and what a parameter leaks. Page 5: sizes, constants, the 8-byte summary of each parameter in export data, and the messages.  
 *Required or optional:* A first version may send every addressed variable to the heap, but then the runtime does not compile: it forbids that.  
 *Test:* -m output, line by line.  
 *After:* 3.23, 3.29  

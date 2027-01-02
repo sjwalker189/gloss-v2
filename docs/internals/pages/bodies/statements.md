@@ -21,7 +21,7 @@ The pseudocode makes the elements as records, one for each code, with the names 
 
 - A list of values, `multiExpr`, is a list, or the record `Results` when the results of one call are given out.
 - The callee of a call is an expression, a `Bound` (a receiver and its method) or an `Instance` (a function with type arguments). In the file two bools tell which.
-- A type is the record of the type. How types, objects and dictionaries are written is the subject of [[3.3]]. A `convRTTI` or an `rtype` is the type, or the two types, that it is about.
+- A type is the record of the type, and an [[alias]] stays one: with `type Al = Point;` a `&p` of a `p: Al` has the type `*Al` in the unit, not `*Point`. For the `=` of the pseudocode the two are one type, so nothing converts one to the other. How types, objects and dictionaries are written is the subject of [[3.3]]. A `convRTTI` or an `rtype` is the type, or the two types, that it is about.
 - A block has the places where its scope opens and closes.
 
 A few records are no elements and only carry something from one procedure to another: `Typed` has an expression and its type, `Held` a node and its variable, `Into` the variable that a block's value goes to, `Return` says that it goes out of the function. Their fields are named where they are made.
@@ -42,6 +42,7 @@ A node has its kind, as in [the syntax tree](../tree/tree.md), and fields for it
 | `names`, `values`, `targets`, `target`, `op` | a declaration, an assignment | the left sides and the right sides. `target` is that of `x++`. `op` is empty for `=`, and `+` for `+=` |
 | `init`, `condition`, `then`, `elseIf`, `elseBlock`, `post`, `body` | `if` and `for` | their parts, or `none` |
 | `over`, `vars`, `varsPos` | `for x in y` | `y`, the variables, and the place of the first. `vars` of a function are its receiver, parameters and results |
+| `found` | `m[k]`, `x.(T)`, `<-c` | the tuple of the type of the value and `bool`, for where both are asked for, or `none` |
 | `label`, `stmt`, `expr` | a statement | a label, that of the loop that it stands before, or that which a `break` names; the statement behind a label; the expression that is a statement |
 | `leaves`, `through` | a `break` | without a label: the loop that it ends; and whether a `match`, or a label that is before no loop, stands between the two |
 | `leftThrough`, `start` | a loop | whether a `break` with `through` ends it; the number of bytes before it in the file |
@@ -79,12 +80,12 @@ The pseudocode is written like that of [the chapter on operands](../operands/mod
 | `index(x, l)` | the place of `x` in the list, or `none` |
 | `text(n)`, `join(l, s)` | the number in digits; the texts of the list with `s` between them |
 | `quoted(s)`, `unquoted(s)` | the string constant with the text `s`: the file has the bytes of `s` as they are, and the quotes are only written here to tell it from a number; the text without the quote at each end |
-| `basic(name)`, `pointerTo(t)` | the record of the type with this name; that of `*t` |
+| `basic(name)`, `pointerTo(t)` | the record of the type with this name; that of `*t`, with `t` as it is called, also if it is an alias |
 | `binaryOp(op)`, `unaryOp(op)` | the name of the back end's [operation](../ref/unit-codes.md): `OADD` for `+`, `ONOT` for `!`. As a prefix both `^` and `~` are `OBITNOT` |
 | `before(p, q)` | whether `p` is the earlier place |
 | `symbolPath(p)` | the path as it is in a symbol, by [`prefix`](../backtypes/types.md#names-and-packages) |
 | `flagBits(marks)` | the bits of [the attributes](../ref/unit-codes.md#attributes-as-bits), joined with `or`: two attributes can have a bit in common |
-| `isSpace(c)` | whether `c` is a space, a tab or the end of a line |
+| `isSpace(c)` | whether `c` is a space, a tab, a line feed or a carriage return. No other character counts |
 | `otherChapter(n)` | nothing here: a kind of node of another chapter |
 
 And these are on the next pages. For a first program each is one line: nothing is hoisted, and `conv` is `expr` with a conversion around it.
@@ -252,9 +253,9 @@ written(b, s):
 {{check bodies-others}}
 | Kind | What it is | Where |
 | --- | --- | --- |
-| `MatchExpr`, `IfPattern`, `DeclarePattern` | `match`, `if val P = x`, and `val [a, b] = xs` | [[3.7]] |
-| `IsExpr`, `AndPattern` | `x is T`, and an `&&` whose right side knows by it that `x` is a `T` | [[3.7]] |
-| `ForOther`, `YieldStmtOther` | a loop over an iterator, and `yield` | [[3.8]] |
+| `MatchExpr`, `IfPattern`, `DeclarePattern` | `match`, `if val P = x`, and `val [a, b] = xs`. On the pages of that chapter the last two are an `IfStmt` and a `DeclareStmt` with a `pattern` | [[3.7]] |
+| `IsExpr`, `AndPattern` | `x is T`, and an `&&` whose right side knows by it that `x` is a `T`: there a `BinaryExpr` with `narrows` | [[3.7]] |
+| `ForOther`, `YieldStmtOther` | a loop over an iterator, there a `ForStmt`, and `yield`, there a `YieldStmt` | [[3.8]] |
 | `Element` | `<Div>…</Div>` | [[3.9]] |
 | `TypeDecl` | a type inside of a function. Nothing is written in its place: it is an object of the package with a number behind its name | [[3.3]] |
 | `ContextName` | the word `context` | a call of the prelude's `Gloss_context`, and `Gloss_setContext` with a copy after a change |
@@ -273,7 +274,8 @@ declare(b, s):
     to <- [defined(b, v) for v in vars]
     types <- [none for v in vars]
     for i from 0 to len(vars) - 1:
-        if vars[i] is Var:
+        if vars[i] is Var
+                and vars[i].name /= "_":
             types <- types[:i]
                 + [vars[i].type]
                 + types[i + 1:]
@@ -283,7 +285,8 @@ declare(b, s):
     return none
 
 defined(b, v):
-    if v is not Var: return assignBlank()
+    if v is not Var or v.name = "_":
+        return assignBlank()
     addLocal(b, v)
     return assignDef(pos: v.pos,
         name: v.name, type: v.type)
@@ -342,7 +345,8 @@ The order matters. `defined` runs before the values are written, but a value can
 values(b, pos, types, es):
     if len(es) = 1 and len(types) > 1
             and (results(b, es[0]) /= none
-            or isTuple(b, es[0])):
+            or isTuple(b, es[0])
+            or foundAs(es[0], types)):
         return several(b, pos, types,
             es[0])
     out <- []
@@ -351,8 +355,17 @@ values(b, pos, types, es):
             to out
     return out
 
+foundAs(e, types):
+    return e.found /= none
+        and any(types[i] /= none
+            and types[i] /=
+                e.found.elems[i]
+            for i in indexes(types))
+
 several(b, pos, types, e):
     rs <- results(b, e)
+    if rs = none and not isTuple(b, e):
+        rs <- e.found.elems
     apart <- rs = none
     if not apart:
         for i from 0 to len(rs) - 1:
@@ -364,7 +377,8 @@ several(b, pos, types, e):
     if apart:
         return elements(b, e, types,
             e.pos)
-    x <- direct(b, e)
+    if e.results = none: x <- expr(b, e)
+    else: x <- direct(b, e)
     out <- []
     for i from 0 to len(rs) - 1:
         to <- types[i]
@@ -386,10 +400,16 @@ results(b, e):
 
 elements(b, e, types, at):
     n <- newNumber(b)
+    t <- typeOf(b, e)
+    y <- expr(b, e)
+    if t.under is not Tuple:
+        t <- e.found
+        y <- exprGlossPack(pos: e.pos,
+            type: t, x: y)
     x <- exprGlossTemp(number: n,
-        pos: e.pos, x: expr(b, e))
+        pos: e.pos, x: y)
     out <- []
-    elems <- typeOf(b, e).under.elems
+    elems <- t.under.elems
     for i from 0 to len(elems) - 1:
         p <- exprFieldVal(x: x,
             pos: e.pos,
@@ -405,6 +425,8 @@ isVoidList(ts):
 ```
 
 A function may have several results, and it may have one that is a tuple. For the first the elements have `multiExpr` with its bool true: one call, and for each result its type and, if the place has another, the conversion to it. This conversion is one that the back end can do alone. A union or a `?*T` is a struct [that the front end puts together](expressions.md#a-value-in-an-enum), so if a place has such a type and the result has not, the results go into a temporary, and each is taken out as a field `F0`, `F1`. A tuple always goes this way.
+
+`v, ok = m[k]` is one element with the index as it is, and the back end sees from the two places that it has to say whether there was a value. The same holds for `x.(T)` and `<-c`. Only if one of the two has to be converted, as with `v: any` and an `int` in the map, is it written like a function with two results, the second a `bool`. For a union they are packed into a tuple `(int, bool)` first.
 
 `exprGlossTemp` is a variable inside of an expression: it works out `x`, keeps it under a number, and has its value. `exprGlossTempRef` reads it again. The numbers count through a function and all functions inside of it.
 

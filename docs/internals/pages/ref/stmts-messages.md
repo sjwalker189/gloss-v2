@@ -42,6 +42,7 @@ The pages on [statements](../stmts/functions.md), [values of blocks](../stmts/va
 | condition | `non-bool ‹1› (type ‹2›) used as condition` |
 | loop condition | `non-bool ‹1› used as condition` |
 | nothing to go over | `cannot range over ‹1›` |
+| no iterator | `cannot range over ‹1›: a function is no iterator. A generator makes one, a function returning Iterator<T> whose body yields` |
 | two names | `range over ‹1› permits at most two iteration variables, and this has ‹2›` |
 | one name | `range over ‹1› permits only one iteration variable: the numbers from 0` |
 | no pairs | `range over ‹1› permits only one iteration variable (two for an Iterator of pairs)` |

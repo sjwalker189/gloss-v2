@@ -1221,6 +1221,34 @@ is refused.
   In one that returns an option it was evaluated twice, and from an element
   within another component's tags it didn't return. Write `val count = x?;`
   before the element.
+- **A name that a test has shown to hold a type** is a copy of what the
+  variable holds, and can no longer be changed: `if x is int { x = 5; }`
+  compiled, and behind the block `x` had its old value. So did `x += 1`,
+  `x.f = v`, `&x`, `x[:]` of an array, and a method with `&self`, in an `if`,
+  behind `&&` and in an arm of a `match` on a union or on `typeof(x)`. To
+  change the variable, assign to it where it has its own type:
+
+      val next = if x is int { x + 1 } else { 0 };
+      x = next;
+
+  To work on the copy, give it a name, `var own = x;`. A method that only
+  reads should take `self`.
+- **`for x in f` of a function**, a `fn(fn(int) bool)`, is an error: a loop
+  goes over an `Iterator<T>`, as the reference said, and nothing made such a
+  function stop at a `break`. Write it as a generator, `fn visit()
+  Iterator<int> { yield 1; }`, and loop over `visit()`; or call it with a
+  function, `visit(n => { ...; return true; });`.
+- **What an element leaves out** has its default value, as in a call:
+  `<Badge label="a"/>` of a `fn Badge(label: string, count: int = 7)` gave a
+  `count` of 0, and `<Card/>` a field `size: int = 5` of 0. A parameter
+  without a default value has to be given: that it was 0, `""` or `None` is
+  now an error. Write the attribute, or give the parameter a default value.
+  An attribute or children for a variadic parameter are an error, too; they
+  stopped the compiler, or were lost.
+- **An attribute that is given twice**, `<Box size={1} size={2}/>`, is an
+  error, as a field and an argument are: the last one counted. So are
+  `children={...}` beside something between the tags, and `attrs={...}`
+  beside an attribute that is an entry of it, as `data-id`. Take one out.
 - **An arm of a `match` that no value gets to** is an error whenever the
   arms before it take all that it does, by one of them or together: the `2`
   of `1 | 2 => ..., 2 => ...`, `Some(b)` behind `Some(true)` and
@@ -1291,3 +1319,10 @@ is refused.
 - **The default values of a method `_` of an interface**, and of the methods
   of an `interface _`, are checked as those of any other are: `interface I {
   fn _(self, n: int = "x"); }` compiled.
+- **A `T` limited to `int | string` is no `int | string`.** It stands for the
+  one or the other, and a value of type `T` was taken for the union, which
+  stopped the compiler. `val u: int | string = x;`, `U(x)` and a return of
+  `x` as the union are errors now: go through `any`, `match typeof(x)`. The
+  other way was accepted too: an `int` can't be returned, or assigned, as
+  such a `T`, which may be `string`. Return an `int`, or take the value as a
+  `T`.

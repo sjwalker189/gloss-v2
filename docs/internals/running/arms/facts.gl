@@ -1,0 +1,421 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package unified;
+
+// What the checker knows of patterns, arms and narrowed names, as records
+// (bodies/tree.gl): for the pseudocode of chapter 3.7. The pages on bodies set
+// the nodes with patterns aside. With TreeWhole they have their own kinds and
+// these fields besides.
+
+import std.internal.strings;
+
+import std.cmd.glossc.ast;
+import std.cmd.glossc.check;
+import std.cmd.glossc.cst;
+import std.cmd.glossc.internal.go.constant;
+import std.cmd.glossc.types;
+
+pub var TreeWhole = false;
+
+impl Tree {
+	// more sets the fields that only the later chapters read.
+	fn more(&self, r: *Rec, n: cst.Node) {
+		if !TreeWhole {
+			return;
+		}
+		for f in ["pattern", "wants", "words", "about"] {
+			r.set(f, Val.Absent);
+		}
+		r.set("narrows", treeItems([]));
+		r.set("yields", treeTruth(false));
+		match ast.stmt(n) {
+			Some(If(s)) => if val Some(d) = s.binding() {
+				self.binding(r, d);
+			} else {
+				r.set("narrows", self.narrowings(n, must(s.condition())));
+			},
+			Some(For(s)) => self.loopMore(r, s),
+			Some(Declare(d)) => if d.pattern().isSome() || d.targets().any(t => match t {
+				Name(_) => false,
+				_ => true,
+			}) {
+				self.binding(r, d);
+			},
+			Some(Yield(k)) => self.yieldFields(r, k),
+			Some(Break(j)) => self.jumpMore(r, j),
+			Some(Continue(j)) => self.jumpMore(r, j),
+			_ => {},
+		}
+		match ast.expr(n) {
+			Some(Binary(b)) => r.set("narrows", self.narrowings(n, must(b.lhs()))),
+			Some(Is(e)) => {
+				r.set("value", self.maybeExpr(e.value()));
+				val nil_ = strings.trimSpace(must(e.typ()).syntax().text()) == "nil";
+				r.set("asked", if nil_ { Val.Absent } else { Val.Rec(self.typ(self.b.typeOfRef(must(e.typ())))) });
+			},
+			Some(Match(m)) => self.matchFields(r, m),
+			Some(Arrow(_)) | Some(FnLit(_)) => r.set("words", self.wordsOf(n)),
+			Some(Element(e)) => self.elementFields(r, e),
+			_ => {},
+		}
+		if val Some(Attribute | EmbeddedExpr | Element) = n.parent().map(p => p.kind()) {
+			r.set("words", self.wordsOf(n));
+		}
+		if n.kind() == cst.NodeKind.Block {
+			r.set("yields", treeTruth(yieldsIn(n)));
+			r.set("returns", treeTruth(returnsIn(n)));
+		}
+	}
+
+	fn wordsOf(&self, n: cst.Node) Val {
+		var out: List<Val> = [];
+		wordsIn(n, &out);
+		return treeItems(out);
+	}
+
+	// binding is val P = v.
+	fn binding(&self, r: *Rec, d: ast.DeclareStmt) {
+		r.set("value", self.maybeExpr(d.values().first()));
+		r.set("pattern", Val.Rec(match d.pattern() {
+			Some(p) => self.pattern(p, self.b.typeOf(d.values()[0])),
+			None => self.exprPattern(d.targets()[0], self.b.typeOf(d.values()[0])),
+		}));
+	}
+
+	// narrowings are the variables that stand for a name in what c guards,
+	// each with the test x is T of c that it is from.
+	fn narrowings(&self, n: cst.Node, c: ast.Expr) Val {
+		var tests: List<ast.IsExpr> = [];
+		self.b.collectIs(c, &tests);
+		var out: List<Val> = [];
+		for v in self.b.implicitsOf(n) {
+			if val Some(t) = tests.find(t => strings.trimSpace(must(t.value()).syntax().text()) == v.name) {
+				val r = self.new("Narrowed", _ => {});
+				r.set("var", Val.Rec(self.variable(v)));
+				r.set("test", Val.Rec(self.node(t.syntax())));
+				out.push(Val.Rec(r));
+			}
+		}
+		return treeItems(out);
+	}
+
+	fn matchFields(&self, r: *Rec, m: ast.MatchExpr) {
+		val s = must(m.subject());
+		r.set("subject", Val.Rec(self.node(s.syntax())));
+		r.set("typeof", Val.Absent);
+		if isTypeofSubject(s) {
+			if val Call(c) = s {
+				r.set("typeof", self.maybeExpr(c.args()[0].value()));
+			}
+		}
+		r.set("unchecked", treeTruth(check.translatedPkg(self.p.pkg.path)));
+		// (Only of a value in an interface, of a type parameter or of a union
+		// is a pattern's name looked for among the types.)
+		val byTypes = isTypeofSubject(s) || isUnion(self.b.typeOf(s));
+		var out: List<Val> = [];
+		for a in m.arms() {
+			val n = a.syntax();
+			val x = self.new("Arm", _ => {});
+			x.set("pos", treeText(self.place(n.start())));
+			x.set("end", treeText(self.place(n.end() - 1)));
+			x.set("guard", self.maybeExpr(a.guard()));
+			val p = self.pattern(must(a.pattern()), self.b.typeOf(s));
+			x.set("pattern", Val.Rec(p));
+			x.set("types", if byTypes { self.armTypesOf(must(a.pattern())) } else { Val.Absent });
+			x.set("narrowed", treeItems(self.b.implicitsOf(n).map(v => Val.Rec(self.variable(v))).collect()));
+			x.set("body", match must(a.body()) {
+				Statement(s) => Val.Rec(self.node(s.syntax())),
+				Value(e) => {
+					val i = self.new("ExprStmt", _ => {});
+					i.set("expr", Val.Rec(self.node(e.syntax())));
+					i.set("goes", Val.Absent);
+					i.set("pos", treeText(self.place(e.syntax().start())));
+					Val.Rec(i)
+				},
+			});
+			out.push(Val.Rec(x));
+		}
+		r.set("arms", treeItems(out));
+	}
+
+	// armTypesOf are the types that an arm names, with none for nil, or none if
+	// it is no arm of types.
+	fn armTypesOf(&self, p: ast.Pattern) Val {
+		if !self.b.isTypeArm(p) {
+			return Val.Absent;
+		}
+		var ts: List<?types.Type> = [];
+		self.b.unionArmTypes(p, &ts);
+		return treeItems(ts.map(t => match t {
+			Some(t) => Val.Rec(self.typ(t)),
+			None => Val.Absent,
+		}).collect());
+	}
+
+	// The patterns.
+
+	fn patternRec(&self, kind: string, n: cst.Node) *Rec {
+		val r = self.new(kind, _ => {});
+		r.set("pos", treeText(self.place(n.start())));
+		r.set("text", treeText(strings.trimSpace(n.text())));
+		for f in ["var", "const", "type", "fixed", "variant", "member"] {
+			r.set(f, Val.Absent);
+		}
+		r.set("isNil", treeTruth(strings.trimSpace(n.text()) == "nil"));
+		r.set("parts", treeItems([]));
+		r.set("elements", treeItems([]));
+		r.set("alternatives", treeItems([]));
+		return r;
+	}
+
+	fn declared(&self, r: *Rec, t: ?cst.SyntaxToken) bool {
+		if val Some(o) = t.andThen(t => self.b.def(t)) {
+			r.set("var", Val.Rec(self.object(o)));
+			return true;
+		}
+		return false;
+	}
+
+	// means sets what a name, a literal or a variant stands for, where the value
+	// has the type t.
+	fn means(&self, r: *Rec, n: cst.Node, t: types.Type, tok: ?cst.SyntaxToken) {
+		val b = self.b;
+		if val Some(v) = b.u.info.variants.get(b.key(n)) {
+			r.set("variant", Val.Rec(self.use(v.typ, v.index)));
+			return;
+		}
+		val recorded = b.u.info.types.get(b.key(n));
+		if val Some(o) = tok.andThen(t => b.use(t)) {
+			match typeof(o) {
+				*types.Const => {
+					self.constantIs(r, n, t, o.value, Some(o.typ));
+					return;
+				},
+				*types.Var => if o.fixed {
+					r.set("fixed", Val.Rec(self.variable(o)));
+					return;
+				},
+				_ => {},
+			}
+		}
+		if val Some(tv) = recorded {
+			if val Some(v) = tv.val {
+				self.constantIs(r, n, t, v, None);
+				return;
+			}
+		}
+		if val Some((et, i)) = self.variantNamed(t, tok) {
+			r.set("variant", Val.Rec(self.use(et, i)));
+		}
+	}
+
+	// variantNamed is the variant of the enum t, or of the one that t points
+	// to, that has the name.
+	fn variantNamed(&self, t: types.Type, tok: ?cst.SyntaxToken) ?(types.Type, int) {
+		val et = pointedEnum(t)?;
+		val name = (tok?).text();
+		val i = must(enumOf(et)).variants.findIndex(v => v.name == name)?;
+		return Some((et, i));
+	}
+
+	fn constantIs(&self, r: *Rec, n: cst.Node, t: types.Type, v: constant.Value, typ: ?types.Type) {
+		r.set("const", self.constant(v));
+		val ct = typ ?? self.b.u.info.types.get(self.b.key(n)).map(t => t.typ) ?? types.Invalid;
+		if ct != types.Invalid {
+			r.set("type", Val.Rec(self.typ(ct)));
+		}
+		if isUnion(t) {
+			r.set("member", Val.Rec(self.typ(self.b.unionConst(t, n, v, typ ?? types.Invalid))));
+		}
+	}
+
+	fn use(&self, t: types.Type, i: int) *Rec {
+		val u = self.new("VariantUse", _ => {});
+		u.set("type", Val.Rec(self.typ(t)));
+		u.set("index", Val.Num(i));
+		return u;
+	}
+
+	fn part(&self, field: int, p: *Rec) Val {
+		val x = self.new("PatternPart", _ => {});
+		x.set("field", Val.Num(field));
+		x.set("pattern", Val.Rec(p));
+		return Val.Rec(x);
+	}
+
+	// payloadOf are the fields of the variant that r means. (Some(r) of an
+	// interface has the interface's own value.)
+	fn payloadOf(&self, r: *Rec, n: cst.Node, t: types.Type, tok: ?cst.SyntaxToken) List<(string, types.Type)> {
+		if val Some(v) = self.b.u.info.variants.get(self.b.key(n)) {
+			return must(enumOf(v.typ)).variants[v.index].fields.map(f => (f.name, f.typ)).collect();
+		}
+		if val Some((et, i)) = self.variantNamed(t, tok) {
+			return must(enumOf(et)).variants[i].fields.map(f => (f.name, f.typ)).collect();
+		}
+		return [("", t)];
+	}
+
+	fn pattern(&self, p: ast.Pattern, t: types.Type) *Rec {
+		val n = p.syntax();
+		val r = self.patternRec(fmtKind(n), n);
+		match p {
+			Bind(x) => if !self.declared(r, x.name()) {
+				self.means(r, n, t, x.name());
+			},
+			Literal(_) => self.means(r, n, t, None),
+			Variant(x) => {
+				self.means(r, n, t, x.name());
+				val given = if len(x.args()) + len(x.fields()) > 0 { self.payloadOf(r, n, t, x.name()) } else { [] };
+				var parts: List<Val> = [];
+				for i, a in x.args() {
+					parts.push(self.part(i, self.pattern(a, given[i].1)));
+				}
+				for f in x.fields() {
+					val i = must(given.findIndex(g => g.0 == must(f.name()).text()));
+					match f.pattern() {
+						Some(q) => parts.push(self.part(i, self.pattern(q, given[i].1))),
+						None => {
+							val q = self.patternRec("BindPat", f.syntax());
+							if self.declared(q, f.name()) {
+								parts.push(self.part(i, q));
+							}
+						},
+					}
+				}
+				r.set("parts", treeItems(parts));
+			},
+			Tuple(x) => {
+				val ts = tupleTypes(t);
+				var out: List<Val> = [];
+				for i, e in x.elements() {
+					out.push(Val.Rec(self.pattern(e, ts[i])));
+				}
+				r.set("elements", treeItems(out));
+			},
+			List(x) => {
+				val el = sliceElemOf(t) ?? types.Invalid;
+				r.set("elements", treeItems(x.elements().map(e => Val.Rec(self.pattern(e, el))).collect()));
+			},
+			Rest(x) => _ = self.declared(r, x.name()),
+			Or(x) => r.set("alternatives", treeItems(x.alternatives().map(e => Val.Rec(self.pattern(e, t))).collect())),
+			_ => {},
+		}
+		return r;
+	}
+
+	// exprPattern is a pattern that the parser took for an expression.
+	fn exprPattern(&self, e: ast.Expr, t: types.Type) *Rec {
+		val n = e.syntax();
+		match e {
+			Paren(p) => return self.exprPattern(must(p.inner()), t),
+			Name(x) => {
+				val tok = must(x.name());
+				if tok.text() == "_" {
+					return self.patternRec("WildcardPat", n);
+				}
+				val r = self.patternRec("BindPat", n);
+				if !self.declared(r, Some(tok)) {
+					self.means(r, n, t, Some(tok));
+				}
+				return r;
+			},
+			Field(x) => {
+				val r = self.patternRec("VariantPat", n);
+				self.means(r, n, t, x.field());
+				return r;
+			},
+			Call(x) => {
+				val r = self.patternRec("VariantPat", n);
+				val tok = match x.callee() {
+					Some(Name(c)) => c.name(),
+					Some(Field(c)) => c.field(),
+					_ => None,
+				};
+				self.means(r, n, t, tok);
+				val given = self.payloadOf(r, n, t, tok);
+				var parts: List<Val> = [];
+				for i, a in x.args() {
+					val at = match a.label() {
+						Some(l) => must(given.findIndex(g => g.0 == l.text())),
+						None => i,
+					};
+					parts.push(self.part(at, self.exprPattern(must(a.value()), given[at].1)));
+				}
+				r.set("parts", treeItems(parts));
+				return r;
+			},
+			Tuple(x) => {
+				val r = self.patternRec("TuplePat", n);
+				val ts = tupleTypes(t);
+				var out: List<Val> = [];
+				for i, e in x.elements() {
+					out.push(Val.Rec(self.exprPattern(e, ts[i])));
+				}
+				r.set("elements", treeItems(out));
+				return r;
+			},
+			List(x) => {
+				val r = self.patternRec("ListPat", n);
+				val el = sliceElemOf(t) ?? types.Invalid;
+				r.set("elements", treeItems(x.elements().map(e => match e {
+					Spread(s) => {
+						val q = self.patternRec("RestPat", e.syntax());
+						if val Some(Name(m)) = s.value() {
+							_ = self.declared(q, m.name());
+						}
+						Val.Rec(q)
+					},
+					_ => Val.Rec(self.exprPattern(e, el)),
+				}).collect()));
+				return r;
+			},
+			_ => {
+				val r = self.patternRec("LiteralPat", n);
+				self.means(r, n, t, None);
+				return r;
+			},
+		}
+	}
+}
+
+fn tupleTypes(t: types.Type) List<types.Type> {
+	val tt, ok = types.unalias(t).underlying().(*types.Tuple);
+	return if ok { tt.elems } else { [] };
+}
+
+// pointedEnum is t, or what t points to, if it is an enum.
+fn pointedEnum(t: types.Type) ?types.Type {
+	var x = t;
+	loop {
+		if enumOf(x).isSome() {
+			return Some(x);
+		}
+		val p, ok = x.underlying().(*types.Pointer);
+		if !ok {
+			return None;
+		}
+		x = p.elem;
+	}
+}
+
+fn fmtKind(n: cst.Node) string {
+	val name = `${n.kind()}`;
+	return match strings.lastIndex(name, ".") {
+		Some(i) if i >= 0 => name[i + 1:],
+		_ => name,
+	};
+}
+
+fn wordsIn(n: cst.Node, out: *List<Val>) {
+	for t in n.tokens() {
+		val s = t.text();
+		if s != "" && (s[0] == '_' || s[0] >= 'a' && s[0] <= 'z' || s[0] >= 'A' && s[0] <= 'Z' || s[0] >= 0x80) {
+			out.push(treeText(s));
+		}
+	}
+	for c in n.children() {
+		wordsIn(c, out);
+	}
+}

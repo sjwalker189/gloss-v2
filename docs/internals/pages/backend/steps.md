@@ -111,7 +111,6 @@ Now the unit is read, and the package is worked on as one thing, by one task.
 | `ssagen.initConfig` | makes what the SSA passes share: the machine's registers and rules, the symbols of the runtime's functions, and a cache for each worker | `ssaConfig`. From here on no new pointer types are remembered |
 | `coverage.fixup` | nothing: the build command never asks for coverage | |
 | `pgoir.new` | reads a [[profile => 3.27]], if `-pgoprofile` names one | which calls are frequent |
-| `bloop.walk` | nothing: it looks for the package `testing`, which Gloss does not have by this path | |
 | `interleaved.devirtualizeAndInlinePackage` | [[replaces calls => 3.25]] by the bodies of small functions, and calls through an interface by direct ones | shorter ways, longer bodies |
 | `reflectdata.glossDeepCalls` | replaces `clone` and `cmp` of known types by [[functions made for the type => 3.28]], and drops instances that nothing calls now | |
 | `noder.makeWrappers` | makes [[the methods => 3.22]] that only pass a call on, for types that need them | more functions in `target.funcs` |

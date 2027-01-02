@@ -36,7 +36,7 @@ A function of the [[prelude]] is written here with its bare name, `Gloss_str`. I
 | Procedures | What they do | Page |
 | --- | --- | --- |
 | `typeOf`, `expr`, `conv`, `convert`, `as`, `implicit`, `cast` | types, and expressions for a place of a type | [Expressions](expressions.md#conversions) |
-| `default`, `zero`, `variantOf`, `variantValue`, `runs`, `appended` | the type of an untyped constant, zero values, enums and lists | [Expressions](expressions.md#a-value-in-an-enum) |
+| `default`, `isUntyped`, `zero`, `variantOf`, `variantValue`, `runs`, `appended` | the type of an untyped constant, whether a type is that of one, zero values, enums and lists | [Expressions](expressions.md#a-value-in-an-enum) |
 | `writer`, `begin`, `finish`, `addLocal`, `localOf`, `closure`, `returnValue` | a writer for a function, its statements and locals | [Function bodies](statements.md#the-writer) |
 | `several`, `elements` | the values of a call with several results, and of a tuple | [Function bodies](statements.md#declarations-and-assignments) |
 | `held`, `needsHoist` | the variable that has an expression's value; whether it needs statements | [Hoisting](hoisting.md) |
@@ -610,7 +610,10 @@ builtin(b, e):
                 for x in xs[1:]],
             rtype: rtype)
     if name in ["clone", "matches"]:
-        t <- default(typeOf(b, xs[0]))
+        t <- typeOf(b, xs[0])
+        if isUntyped(t) and len(xs) = 2:
+            t <- typeOf(b, xs[1])
+        t <- default(t)
         if e.asAny: t <- basic("any")
         f <- "Gloss_cmp"
         if name = "clone":

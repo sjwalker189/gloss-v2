@@ -72,6 +72,14 @@ is held to is in the last column.
 | `bodies-others` | check | the kinds of nodes that chapters 3.5 and 3.6 leave to others, or that no body has: "nowhere" in the third column | the grammar's list of kinds, the bodies of the tree, and `running/bodies/apart.txt` |
 | `bodies-elsewhere` | check | the procedures that a page takes from the other pages of 3.5 and 3.6, with a link to the page in the third column | the pseudocode |
 | `bodies-planted` | check | mistakes of `running/bodies/planted.txt` | the made programs, which show each of them |
+| `arms-written` | check | a function `f` with a match, a loop over an iterator, a `yield` or an element, and its body in the unit in one line. `running/arms/made.txt` has the declarations that it can use | the unit, and the pseudocode of chapters 3.5 to 3.9, which `running/bodies` runs |
+| `arms-written` | fence | such a function. What it becomes is shown below it | the same |
+| `arms-read` | check | a body in the unit piece by piece, all together the whole of it, and what each is. `arms-read above` is of the listing above the table, `arms-read F` of the function `F` of `running/main.gl` | the unit |
+| `arms-change` | fence | `arms-change PAGE`: lines of the pseudocode on `pages/bodies/PAGE.md`, where one with `- ` before it goes, and one with `+ ` comes | the lines are on that page once, and the changed pseudocode is compared |
+| `arms-facts` | check | the fields that only the pages of 3.7 to 3.9 read of what the checker left. All tables together have each once | the pseudocode, and `running/arms`, `loops` and `elements` |
+| `arms-elsewhere` | check | the procedures that a page takes from other pages of 3.5 to 3.9, with a link to the page in the third column | the pseudocode |
+| `arms-planted` | check | mistakes of `planted.txt` in `running/arms`, `loops` and `elements` | the made programs, which show each of them |
+| `arms-faults` | check | what the compiler does otherwise than the pages say. All tables together have each once | `running/arms/faults.txt` and `broken.txt`: the compiler still does it |
 | `stmts-steps` | fence | `main`, or statements: each statement of the walk with the names that it declares | the pseudocode, run |
 | `stmts-paths` | fence | a function: each statement with the paths that are narrowed before it | the same |
 | `stmts-tails` | fence | a function: each last expression, what it is the value of, and the type that is wanted | the same |
@@ -345,6 +353,15 @@ is held to is in the last column.
 | `build-state` | check | the names that the steps share, by the first column | the names that the reader of the steps knows |
 | `build-words` | check | the words of a tree in text form | `running/build/tree.gl`, which writes them |
 | `buildtree` | stage | `{{dump buildtree FUNC}}`: the tree that SSA is built of, in the form of build/text | `running/build/record.gl`, which is the compiler with that one addition |
+| `callorder-words` | check | the words that a line of callorder/text can have | `running/escape/tree.gl`, which writes them |
+| `escape-graph` | directive | `{{escape-graph FUNC [in FILE] \| CAPTION}}`: the locations of a function with what flows into each, and what is known of each at the end | the steps of the pages, whose result is compared with the compiler's |
+| `escape-limits` | check | a limit by its name in the compiler, what it is, and what it is with `-smallframes` | the source |
+| `escape-marks` | check | the marks of a location, by the first column | the source |
+| `escape-says` | check | a function `fn f(...)`, and the lines that `-m` writes of it | the compiler |
+| `escape-messages` | stage | `{{dump escape-messages [WORDS]}}`: the lines of `-m`; with WORDS those that have one of them | the compiler |
+| `escape-once` | stage | `{{dump escape-once FUNC...}}`: which variables of these functions are set once, and what is known of their values | the compiler |
+| `escape-order` | stage | `{{dump escape-order}}`: the groups of the call graph, in their order | the compiler |
+| `escape-tree` | stage | `{{dump escape-tree STEP FUNC}}`: a function in the form of callorder/text, where STEP is `loops`, `turned`, `escape` or `after`. `STEP types` has the types, the places and the functions of other packages | `running/escape/record.gl`, which is the compiler with that one addition |
 | `parts-needed` | check | how rules begin, that every function needs to come through the lowering | the steps of 4.13 with these rules only: each function is lowered, and without any one of them some is not |
 | `parts-often` | check | how often rules were applied, how they begin, and what they do | `measured/parts.txt` |
 | `parts-pieces` | check | a kind of type, what makes a value of it, and what selects its pieces | the steps of the page |
