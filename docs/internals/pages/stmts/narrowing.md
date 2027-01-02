@@ -352,22 +352,17 @@ lasting(ms, ps):
 
 Between the test and the copy something may still happen: `if u is int && change() { … }`, and `change` puts a `string` into `u`. The copy would be made of a value that is no `int` any more. So `ways` puts the test on [the list](#a-list-that-walks) as well, as a `Path` with `copy`, and what ends other paths ends it. The copy is made only if it is still there: that is `lasting`. Nothing else asks for these entries.
 
-`smaller(name, t)` enters a variable `name` with the type `t` into the innermost scope. It may be assigned to if the older one may. The checker writes the new object down with the node of the `if` or the `&&` that made it, in the table [[`implicits` => 2.18]]. In an arm of a `match` a type does the same for the name behind `match`: [[2.15]].
+`smaller(name, t)` enters a variable `name` with the type `t` into the innermost scope. Its `copyOf` is the older one. The checker writes the new object down with the node of the `if` or the `&&` that made it, in the table [[`implicits` => 2.18]]. In an arm of a `match` a type does the same for the name behind `match`: [[2.15]].
 
-Once the copy is made, nothing has to end this kind of narrowing. What other code does to the older variable does not reach the copy. It goes the other way too: an assignment in the block changes the copy, and behind the block the older value is back. The program below prints 5 and then 1. Whoever has written `u = 5` will not expect it, and it is the price of the copy.
+Once the copy is made, nothing has to end this kind of narrowing. What other code does to the older variable does not reach the copy. It goes the other way too: an assignment in the block would change the copy, and behind the block the older value would be back. Whoever writes `u = 5` does not expect that. So [an assignment is refused](../operands/changing.md#a-copy-that-a-test-has-made), and with it all else that could change the copy:
 
-```gloss
-import std.fmt;
-
-fn main() {
-	var u: int | string = 1;
-	if u is int {
-		u = 5;
-		fmt.println(u);
-	}
-	fmt.println(u);
-}
-```
+{{check stmts-says}}
+| In `ask` | What the checker says |
+| --- | --- |
+| `var u: int \| string = 1; if u is int { u = 5; }` | `cannot assign to u: u is a copy here, the int that the test has found in it, and the change would be lost: change a variable of your own (var own = u;), and assign to u behind the block` |
+| `var u: int \| string = 1; if u is int { u++; }` | `cannot change u: u is a copy here, the int that the test has found in it, and the change would be lost: change a variable of your own (var own = u;), and assign to u behind the block` |
+| `var u: int \| string = 1; if u is int { save(); } else { u = 5; }` | accepted |
+| `var u: int \| string = 1; for u is int && u < 3 { u = "a"; }` | accepted |
 
 Only names are narrowed by `is`. A path gets the type of [an arm of `match typeof(self.state)`](#arms-blocks-and-labels). If `self.state` is an interface, or a value of a type parameter, it has that type only where a field or a method follows, each read tests it anew when the program runs, and there may be no assignment to it or to a part of it.
 
@@ -396,8 +391,8 @@ Each of these programs would follow a pointer that is `nil` if the checker let i
 | `fn main() { var p: ?*N = Some(&N(v: 1)); if p != None { val z: **N = &(p); p = None; _ = (*z).v; } }` | parentheses behind `&` |
 | `fn main() { var p: ?*N = Some(&N(v: 1)); var g = () => {}; val f = () => { if p != None { g(); _ = p.v; } }; g = () => { p = None; }; f(); }` | that `g` is another function by the time `f` runs |
 | `fn main() { var p: ?*N = Some(&N(v: 1)); var g = () => {}; defer { if p != None { g(); _ = p.v; } } g = () => { p = None; }; }` | the same for a `defer` |
-| `fn main() { var p: ?*N = Some(&N(v: 1)); val it = (y: fn(int) bool) => { if p != None { _ = y(1); _ = p.v; } }; for x in it { p = None; _ = x; } }` | that the body of a loop is a function |
-| `fn main() { var p: ?*N = Some(&N(v: 1)); var keep = (n: int) => true; val it = (y: fn(int) bool) => { keep = y; }; for x in it { p = None; _ = x; } if p != None { _ = keep(1); _ = p.v; } }` | that it can be kept, and run when the loop is over |
+| `fn main() { var p: ?*N = Some(&N(v: 1)); val it = fn() Iterator<int> { if p != None { yield 1; _ = p.v; } }; for x in it() { p = None; _ = x; } }` | that the body of a loop is a function |
+| `fn main() { var p: ?*N = Some(&N(v: 1)); var keep = (n: int) => true; val save = (f: fn(int) bool) => { keep = f; }; save(x => { p = None; return x > 0; }); if p != None { _ = keep(1); _ = p.v; } }` | that a function can be kept, and run when the call that got it is over |
 | `fn main() { G = Some(&N(v: 1)); if G != None { _ = D(); _ = G.v; } }` | the default value of a field |
 | `fn main() { var p: ?*N = Some(&N(v: 1)); val g = () => { p.wipe(); }; if p != None { g(); _ = p.v; } }` | a method with `&self` on an `Option` |
 | `fn main() { var u: *N \| string = &N(v: 1); val g = () => { u = "s"; true }; if u is *N && g() { val q: *N = u; _ = q.v; } }` | that a union can change between the test and the copy |

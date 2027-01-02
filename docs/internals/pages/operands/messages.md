@@ -189,6 +189,8 @@ These texts are parts of others, which `say` puts into a hole:
 | a parameter | `parameter ‹1› is immutable` |
 | a val | `it is declared with val` |
 | no reason | `it can't change` |
+| a copy | `‹1› is a copy here, the ‹2› that the test has found in it, and the change would be lost: change a variable of your own (var own = ‹1›;), and assign to ‹1› behind the block` |
+| a copy of a val | `‹1› is a copy here, the ‹2› that the test has found in it, and the change would be lost: change a variable of your own (var own = ‹1›;)` |
 | write the shift | `: write ‹1›(int(‹2›) ‹3› ‹4›)` |
 | after ?. | `?. gives a value, not a field to change` |
 | a byte of a text | `a string's bytes don't change` |

@@ -1956,6 +1956,16 @@ the variable has the member type: in the block of `if v is T` and on
 the right of `v is T &&`. A `match` on a union names its member types,
 and in each arm the value has that type ([Match](#match)).
 
+The variable is a **copy** there, of the member that the test has found.
+What is written to a copy would be lost, so nothing of it can be changed
+where it has the member type: not the name, a field or an element in it,
+its address cannot be taken, nor a method called on it that takes
+`&self`. What a pointer or a list in it leads to can change. To change the
+value, change a variable of its own (`var own = v;`), and assign to `v`
+where it has the union's type again, behind the block or in an `else`. It
+is the same with a name in an arm of `match typeof(v)`, whatever the type
+of `v` is.
+
 A union with `nil` has the zero value `nil`; another has none. Unions
 of comparable types are compared with `==`.
 
@@ -1989,6 +1999,19 @@ fn main() {
 
 ```output
 #7 nobody @ada 3
+```
+
+```gloss-error
+fn main() {
+	var id: int | string = 1;
+	if id is int {
+		id += 1;
+	}
+}
+```
+
+```output
+cannot assign to id: id is a copy here, the int that the test has found in it, and the change would be lost: change a variable of your own (var own = id;), and assign to id behind the block
 ```
 
 ### Type declarations
@@ -3249,7 +3272,8 @@ fn main() {
 
 `Iterator<T>` is [opaque](#opaque-types): generators make iterators,
 as do the prelude's `iter()` and lazy methods of lists, maps, sets and
-strings. A function value is not an iterator, an iterator is not
+strings. A function value is not an iterator, and no `for` goes over
+one: nothing would make it stop at a `break`. An iterator is not
 called, and there is no zero iterator (a variable of the type needs a
 value).
 
@@ -3277,6 +3301,22 @@ fn main() {}
 
 ```output
 Iterator<int> is opaque: a generator makes one
+```
+
+```gloss-error
+fn visit(emit: fn(int) bool) {
+	_ = emit(1) && emit(2);
+}
+
+fn main() {
+	for n in visit {
+		_ = n;
+	}
+}
+```
+
+```output
+a function is no iterator
 ```
 
 ```gloss-error
@@ -4518,7 +4558,11 @@ of interface nodes with the `gloss/ui` packages.
 The tag is a name in scope. If it names a struct type, the element
 is a value of that type with the attributes as its fields; if it
 names a function, the element is a call with the attributes as its
-labeled arguments. What is between the tags is given as the field or
+labeled arguments. A field or parameter without an attribute has its
+default value, and it is an error to leave out a parameter that has
+none. A variadic parameter gets no arguments from an element. No
+attribute is given twice, and `children` is one if there is something
+between the tags. What is between the tags is given as the field or
 parameter named `children`: text, nested elements, and `{expression}`
 for any value, or for a list whose elements are all children. An
 attribute without a value is `true`. Each attribute is written with its

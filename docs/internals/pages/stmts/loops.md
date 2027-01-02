@@ -92,7 +92,10 @@ over(s):
         u <- under(u.elem)
     ts <- parts(u, x, len(ns), e)
     if x.mode /= Invalid:
-        if ts = []:
+        if ts = [] and u is Signature:
+            error(e, "no iterator",
+                x.type)
+        else if ts = []:
             error(e, "nothing to go over",
                 x.type)
         else if len(ns) > 2:
@@ -106,10 +109,6 @@ over(s):
     if u is Chan: changedByCall()
     if u is Signature:
         ofIterator(s)
-        if iterated(x.type) = none:
-            here.open <- here.open
-                + changesOf(s.body,
-                    s.body)
         changedByCall()
     for i from 0 to len(ns) - 1:
         t <- basic(Invalid)
@@ -135,27 +134,28 @@ parts(u, x, n, e):
             return [t, t]
         if u.kind in texts():
             return [int, basic(I32)]
-    if u is Signature
-            and len(u.params) = 1:
-        return ofYield(under(
-            u.params[0].typ), x, n, e)
+    if u is Signature:
+        return ofYield(
+            iteratorOf(x.type), x, n, e)
     return []
 
-ofYield(y, x, n, e):
-    if y is not Signature: return []
-    ts <- [p.typ for p in y.params]
-    if len(ts) = 2: return ts
-    if len(ts) /= 1: return []
-    p <- under(ts[0])
+ofYield(t, x, n, e):
+    if t = none: return []
+    p <- under(t)
     if n = 2 and p is Tuple
             and len(p.elems) = 2:
         return p.elems
     if n = 2:
         error(e, "no pairs", x.type)
-    return [ts[0], ts[0]]
+    return [t, t]
+
+iteratorOf(t):
+    if not param(t): return iterated(t)
+    return iterated(members(
+        unalias(t).constraint)[0])
 ```
 
-An iterator is [a function that takes the loop's body](../package/prelude.md): `Iterator<T>` is a type for `fn(yield: fn(T) bool)`. So any function of this form can be gone through, and two parameters of `yield` give two names. A function that is no `Iterator<T>` can do more with the body than a generator can: keep it, and call it when the loop is over. So what the body assigns to is then [given away](losing.md#functions-and-defer), as with an arrow function.
+An iterator is [a function that takes the loop's body](../package/prelude.md): `Iterator<T>` is a type for `fn(yield: fn(T) bool)`, and `iterated` gives its `T`. A type parameter that stands for one `Iterator<T>` alone is as good, so `iteratorOf` asks its constraint, which has one type, or `coreOf` had not found a function. Another function of the same form is refused. Nothing would make it heed a `break`, and it could keep the body and call it when the loop is over.
 
 {{check stmts-names}}
 | In a function | Names and types |
@@ -176,6 +176,7 @@ A name of such a loop may be assigned to, as if it had been declared with `var`.
 | In a function | What the checker says |
 | --- | --- |
 | `for x in r { }` | `cannot range over f64` |
+| `fn g(f: fn(fn(int) bool)) { for x in f { } }` | `cannot range over fn(fn(int) bool): a function is no iterator. …` |
 | `for i, x in n { }` | `range over int permits only one iteration variable: the numbers from 0` |
 | `for a, b, c in m { }` | `range over Map<string, int> permits at most two iteration …` |
 | `for a, b in evens(n) { }` | `range over Iterator<int> permits only one iteration variable (two …` |

@@ -17,6 +17,7 @@ search: Which expressions the Gloss checker lets a program assign to, point to, 
 | `val k = p; k = p;` | `cannot assign to k: it is declared with val` |
 | `Home.ink = 1;` | `cannot assign to Home.ink: Home is a constant` |
 | `pens["a"].ink = 1;` | `cannot assign to pens["a"].ink: pens["a"] is a map's value, not a variable: change a copy of it, and store that in the map` |
+| `var z = either; if z is int { z = 5; }` | `cannot assign to z: z is a copy here, the int that the test has found in it, and the change would be lost: change a variable of your own (var own = z;), and assign to z behind the block` |
 
 `total += area(s)` changes `total`, which was declared with `var`. In the table `p` and `q` are both parameters, and only `q.at.x` may change. `q` is a pointer. The parameter is a copy of the pointer, but the pen is the caller's, and the caller has handed out its address on purpose.
 
@@ -33,6 +34,7 @@ The operand of a name and of its parts has the marks `readonly` and `inParam`. T
 | a `val` of a constant | [mostly `Constant`](#a-constant-that-is-pointed-to) | | |
 | a parameter, `self` | `Variable` | yes | yes |
 | a computed constant | `Variable` | yes | yes |
+| a name that [a test has shown to hold a `T`](../stmts/narrowing.md#a-member-of-a-union) | `Variable` | yes | yes |
 | a field, an element of a tuple or an array | `Variable` | as `inParam` | as before the dot or the bracket |
 | the same through a pointer | `Variable` | no | no |
 | an element of a list or a map | `Variable` | no | no |
@@ -50,7 +52,7 @@ target(e):
     if x.mode = Constant
             or x.mode = Variable
             and x.readonly:
-        why <- reason(e)
+        why <- reason(e, true)
     else if x.mode /= Variable:
         error(e, "no target", e)
         return x
@@ -68,14 +70,23 @@ While `e` is looked at, `stored(e)` is true, for this node and none inside it. S
 
 If something is wrong with the left side, the right one is still looked at and compared.
 
-```pseudo | Why a name cannot change. findName(n) is the object that the name n stands for here, isLocal(o) says that a constant is the val of a function, and say gives a text of the table without reporting it.
-reason(e):
+```pseudo | Why a name cannot change. findName(n) is the object that the name n stands for here, isLocal(o) says that a constant is the val of a function, and say gives a text of the table without reporting it. assigned is false for the receiver of a method.
+reason(e, assigned):
     k <- inConstant(e)
     if k /= none:
         return say("a constant", k)
     o <- none
     if root(e) /= none:
         o <- findName(root(e))
+    if o is Var and o.copyOf /= none:
+        if not isParam(o.copyOf) and not (
+                assigned and o.isVal
+                and bare(e) /= none):
+            return ofCopy(e)
+        o <- o.copyOf
+    else:
+        why <- ofCopy(e)
+        if why /= none: return why
     if o is Var and isParam(o):
         if o.name = "self":
             if under(o.typ) is Pointer:
@@ -96,6 +107,48 @@ root(e):
         return root(e.base)
     return none
 ```
+
+### A copy that a test has made
+
+Behind `if either is int` the name `either` is [another variable](../stmts/narrowing.md#a-member-of-a-union), into which the `int` has been copied. Its `copyOf` is the older one. What is written to the copy never reaches that one, so nothing of the copy may change: not the name, not a field in it, not by a method with `&self`. A pointer to it is refused as well, for the same reason. What lies behind a pointer or in a list is no part of the copy, and may change. A path in [an arm of `match typeof(p.x)`](parts.md#the-four-sorts-of-dots) is such a copy too, made anew at each read.
+
+```pseudo | Why e can't change, if it is a copy that a test has made or a part of one, or none.
+ofCopy(e):
+    t <- armType(e)
+    if t /= none:
+        return say("a copy", code(e), t)
+    if e is ParenExpr:
+        return ofCopy(e.inner)
+    if e is NameExpr:
+        o <- findName(e)
+        if o is not Var
+                or o.copyOf = none:
+            return none
+        if o.isVal:
+            return say("a copy of a val",
+                code(e), o.typ)
+        return say("a copy", code(e),
+            o.typ)
+    if e is not FieldExpr or IndexExpr
+            or e.base = none
+            or coreOf(typed(e.base))
+                is Pointer, Slice
+                    or MapType:
+        return none
+    return ofCopy(e.base)
+```
+
+If the older variable is a parameter or a `val`, the message is the one that it would have had before the test. `isVal` of the copy is true for both.
+
+{{check operands-says}}
+| In `ask` | What the checker says |
+| --- | --- |
+| `val z = either; if z is int { z = 5; }` | `cannot assign to z: it is declared with val` |
+| `if either is int { either = 5; }` | `cannot assign to either: parameter either is immutable` |
+| `var z = either; if z is int { _ = &z; }` | `cannot take the address of z: z is a copy here, the int that the test has found in it, and the change would be lost: change a variable of your own (var own = z;), and assign to z behind the block` |
+| `val z = either; if z is int { _ = &z; }` | `cannot take the address of z: z is a copy here, the int that the test has found in it, and the change would be lost: change a variable of your own (var own = z;)` |
+| `var z: Pen \| int = 1; match z { Pen => { z.fill(); }, _ => {} }` | `cannot call fill (an &self method) on z: z is a copy here, the Pen that the test has found in it, and the change would be lost: change a variable of your own (var own = z;), and assign to z behind the block` |
+| `var z: *Pen \| int = 1; if z is *Pen { z.ink = 1; z.fill(); _ = &z.ink; }` | accepted |
 
 ## What has a place
 
@@ -218,7 +271,8 @@ address(e, hint):
             and x.mode /= Variable:
         return error(v,
             "address of a function", v)
-    why <- noHome(v) ?? mapValue(v)
+    why <- noHome(v) ?? ofCopy(v)
+        ?? mapValue(v)
     if why /= none:
         return error(v, "no address", v,
             why)
@@ -395,11 +449,13 @@ changing(e, x, m):
             and corePath(m.pkg.path):
         error(e.field,
             "method of the prelude", n,
-            e.base, reason(e.base))
+            e.base,
+            reason(e.base, false))
     else:
         error(e.field,
             "method that changes", n,
-            e.base, reason(e.base))
+            e.base,
+            reason(e.base, false))
 
 unnamed(b, x):
     return b is CallExpr

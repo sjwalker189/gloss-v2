@@ -96,7 +96,7 @@ The pages on patterns use the words of [the pages on expressions](../operands/me
 | `insideTypeof(e)` | the `x` of `typeof(x)`, or `none` for every other expression | [the page on a match](../patterns/match.md#a-match-on-the-type) |
 | `bind(n, t)` | enters the name of the token `n` in the current scope, as a `val` of the type `t` | [[2.2]] |
 | `namesIn(p)` | the names that `bind` has got for tokens inside `p`, each once, sorted by their bytes | [the page on names](../patterns/names.md#one-procedure-for-each-form) |
-| `narrow(a, n, t)` | enters the name `n` in the scope of the arm `a`, as a `val` of the type `t` | [[2.16]] |
+| `narrow(a, n, t)` | enters the name `n` in the scope of the arm `a`, as [a copy](../operands/changing.md#a-copy-that-a-test-has-made) of the type `t` | [[2.16]] |
 | `errorOnce(at, m, ...)` | `error`, but nothing if the message before it was the same at the same place | |
 | `joined(l)` | the texts of the list, with `, ` between them | |
 | `sameLetters(a, b)` | whether two names are the same but for capital and small letters | |

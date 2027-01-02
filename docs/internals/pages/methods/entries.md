@@ -54,7 +54,7 @@ What a test shows is a question of [[2.16]]. This is where the answer stands:
 | `fn f(u: int \| string) { if u is int && u > 1 { _ = u; } }` | `implicits` | `IfStmt if u is int && u > 1 { _ = u; } -> val u: int`, `BinaryExpr u is int && u > 1 -> val u: int` |
 | `fn f(u: int \| *int \| bool) { match u { int if true => {}, *int => {}, int \| bool => {} } }` | `implicits` | `MatchArm int if true => {} -> val u: int`, `MatchArm *int => {} -> val u: *int` |
 | `fn f(a: any) { match typeof(a) { int => {}, bool \| string => {}, nil => {}, _ => {} } }` | `implicits` | `MatchArm int => {} -> val a: int` |
-| `fn f(a: any, b: int \| string) { var x = a; match typeof(x) { int => {}, _ => {} } var u = b; if u is int {} match u { int => {}, string => {} } }` | `implicits` | `MatchArm int => {} -> var x: int`, `IfStmt if u is int {} -> var u: int`, `MatchArm int => {} -> val u: int`, `MatchArm string => {} -> val u: string` |
+| `fn f(a: any, b: int \| string) { var x = a; match typeof(x) { int => {}, _ => {} } var u = b; if u is int {} match u { int => {}, string => {} } }` | `implicits` | `MatchArm int => {} -> var x: int`, `IfStmt if u is int {} -> var u: int`, `MatchArm int => {} -> var u: int`, `MatchArm string => {} -> var u: string` |
 | `fn f(u: int \| string) { for u is int { break; } if !(u is int) { return; } }` | `implicits` | |
 | `struct N { next: ?*N } fn f(n: ?*N) { if n == None { return; } _ = n.next; }` | `narrowed` | `NameExpr n -> Option<*N>` |
 

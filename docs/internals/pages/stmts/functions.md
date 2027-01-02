@@ -627,7 +627,7 @@ step(s):
     if x.mode /= Variable
             or x.readonly:
         error(e, "no change", e,
-            reason(e))
+            reason(e, true))
     else if k /= none:
         error(e, "no change", e,
             say("a constant", k))

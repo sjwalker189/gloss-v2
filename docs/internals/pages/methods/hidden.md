@@ -26,7 +26,7 @@ The pseudocode of the three pages is [read like that of the chapter on expressio
 | `identical(a, b)`, `default(t)` | whether two types are one; the type that an untyped constant gets | [[2.3]] |
 | `allOf(i)`, `methodFor(t, m)`, `sameName(h, m)` | all methods of the interface `i`; the method that `t` has for `m`; whether the two names are one | [[2.5]] |
 | `satisfies(t, c)`, `implements(t, i)` | `ok`, or the reason why not | [[2.5]] |
-| `inConstant(e)`, `reason(e)`, `unnamed(e, x)` | the constant that `e` is a part of; why `e` cannot change; whether it is a value without a place | [2.10, on changing](../operands/changing.md) |
+| `inConstant(e)`, `reason(e, assigned)`, `unnamed(e, x)` | the constant that `e` is a part of; why `e` cannot change; whether it is a value without a place | [2.10, on changing](../operands/changing.md) |
 | `error(at, m, ...)` | a message at the node or token, and the invalid operand | [[2.10]] |
 | the head of an `impl` block, and the signature of a function in it | whether the block is for a type of this package, its type parameters, and what `Self` is | [[2.7]] |
 

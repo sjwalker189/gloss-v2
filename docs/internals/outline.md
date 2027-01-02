@@ -382,15 +382,15 @@ The back end has no match, ?, ??, ?. or block expressions: each becomes statemen
 *After:* 3.5  
 *Sources:* `compiler/lib/unified/{pattern,try}.gl`
 
-**3.7 Lowering match** (required, L, 1 page)  
-Parts of the subject as things that write themselves; conditions and bindings; the plain form (tests in order) and the keyed form (a switch on tag, number or string); when the last arm loses its test. area() in full.  
+**3.7 Lowering match** (required, L, 4 pages)  
+Parts of the subject as things that write themselves; conditions and bindings; the plain form (tests in order) and the keyed form (a switch on tag, number or string); when the last arm loses its test. area() in full. Guards that need statements; if val, for val and val P = v; unions, match typeof, x is T, and the copy that && needs.  
 *Required or optional:* The keyed form is an optimization.  
 *Test:* The tree of area has a switch on _tag with cases 0 and 1.  
 *After:* 3.6  
 *Sources:* `compiler/lib/unified/pattern.gl`
 
-**3.8 Loops over iterators, and generators** (required, S, 1 page)  
-The loop body as a function that answers whether to go on; break, continue, return and labels through it; a generator's body as the function an iterator is.  
+**3.8 Loops over iterators, and generators** (required, S, 2 pages)  
+The loop body as a function that answers whether to go on; break, continue, return and ? through it; a generator's body as the function an iterator is.  
 *Test:* Generator tests of compiler/tests.  
 *After:* 3.5  
 *Sources:* `compiler/lib/unified/rangefunc.gl`, `compiler/lib/check/rangefunc.gl`
