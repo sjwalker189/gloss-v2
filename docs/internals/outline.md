@@ -490,9 +490,9 @@ Which wrappers exist, who must define each, when one is a jump, and why recover 
 *After:* 3.21  
 *Sources:* `compiler/lib/backend/noder/reader.gl`
 
-**3.23 Call graph order and single assignment** (required, S, 1 page)  
-Strongly connected components from the bottom up, with the change for closures; the oracle for "is this variable set once".  
-*Test:* Random graphs.  
+**3.23 Call graph order and single assignment** (required, S, 3 pages)  
+Strongly connected components from the bottom up, with the change for closures; the oracle for "is this variable set once"; the notation of the pseudocode of 3.23, 3.29 and 3.31, and the text form of a package on which it is run.  
+*Test:* Random graphs; the steps on packages of the tree and on random programs, against the compiler.  
 *After:* 3.15  
 *Sources:* `compiler/lib/backend/ir/{scc,reassignment}.gl`
 
@@ -543,8 +543,8 @@ Unused assignments; turning a pointer that only ever names one variable back int
 *After:* 3.25  
 *Sources:* `compiler/lib/backend/deadlocals`
 
-**3.31 Escape analysis** (required, L, 2 pages)  
-Page 1: variables as nodes and assignments as edges weighted by dereferences, for each statement and expression, loop depth, closures. Page 2: solving it, what outlives what, and the 8-byte summary of each parameter in export data.  
+**3.31 Escape analysis** (required, L, 5 pages)  
+Page 1: locations, edges weighted by dereferences, holes, and the order of the work. Page 2: loop depth, and the edges of each statement and expression. Page 3: calls, closures, method values, defer, and numbers that are addresses. Page 4: solving it, what outlives what, and what a parameter leaks. Page 5: sizes, constants, the 8-byte summary of each parameter in export data, and the messages.  
 *Required or optional:* A first version may send every addressed variable to the heap, but then the runtime does not compile: it forbids that.  
 *Test:* -m output, line by line.  
 *After:* 3.23, 3.29  

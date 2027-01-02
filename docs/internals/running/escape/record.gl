@@ -1,0 +1,157 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// What the recorder of the chapters 3.23, 3.29 and 3.31 adds to the package
+// gc of the compiler. Its main.gl gets four calls of recordStep, which
+// gen/escapelive.gl puts in: before the loop variables are copied and after
+// it, before escape analysis, and after it. Nothing is compiled after that.
+
+package gc;
+
+import compiler.backend.base;
+import compiler.backend.ir;
+import compiler.backend.typecheck;
+import compiler.internal.fmt;
+import compiler.internal.osfile;
+
+var recordText: *EscapeText;
+
+// recordFuncs are the functions of the package, and behind them those that it
+// only declares: somebody else has their bodies.
+var recordFuncs: List<*ir.Func>;
+
+var recordWas = Map<*ir.Func, string>({});
+
+fn recordAll(l: List<*ir.Func>) List<*ir.Func> {
+	var all = append(List<*ir.Func>([]), l...);
+	val seen = make(Map<*ir.Func, bool>);
+	for f in l { seen[f] = true; }
+	val see = fn(x: *ir.Name) {
+		if x != nil && x.defn != nil {
+			if val d, ok = x.defn.(*ir.Func); ok && !seen[d] {
+				seen[d] = true;
+				all = append(all, d);
+				recordText.declared[d] = true;
+			}
+		}
+	};
+	for var i = 0; i < len(all); i++ {
+		ir.visit(all[i], fn(n: ir.Node) {
+			match n.op() {
+				ir.oname => if val x = n.(*ir.Name); x.class == ir.pfunc { see(x); },
+				ir.odotmeth | ir.omethvalue | ir.omethexpr => see(ir.methodExprName(n)),
+				ir.oclosure => see(n.(*ir.ClosureExpr).Func.nname),
+				_ => {},
+			}
+		});
+	}
+	return all;
+}
+
+// recordStep writes the package as text to standard output.
+pub fn recordStep(step: string) {
+	base.flushErrors();
+	if step == "loops" {
+		recordText = escapeText();
+		recordFuncs = recordAll(typecheck.target.funcs);
+		recordText.begin(recordFuncs);
+		fmt.printf("=== order\n");
+		recordOrder(typecheck.target.funcs);
+	} else {
+		recordText.look(recordFuncs);
+	}
+	val fns = recordFuncs;
+	val t = recordText;
+	if step == "escape" { recordOnce(fns); }
+	t.out = nil;
+	for f in fns {
+		val from = len(t.out);
+		t.funcText(f);
+		// (Few functions have loops whose variables somebody keeps.)
+		val now = recordJoin(t.out[from:]);
+		if step == "loops" { recordWas[f] = now; }
+		if step == "turned" && recordWas[f] == now { t.out = t.out[:from]; }
+	}
+	t.others();
+	t.describe();
+	t.describePlaces();
+	fmt.printf("=== %s\n", step);
+	val b = recordJoin(t.out);
+	fmt.printf("%s", b);
+	for k, n in t.odd { fmt.printf("odd %s %d\n", k, n); }
+	if step == "after" { fmt.printf("=== end\n"); base.exit(0); }
+	if step == "escape" { fmt.printf("=== says\n"); }
+	_ = osfile.stdout;
+}
+
+fn recordJoin(l: List<string>) string {
+	var n = 0;
+	for s in l { n += len(s) + 1; }
+	var b = make(List<byte>, 0, n);
+	for s in l {
+		b = append(b, s...);
+		b = append(b, '\n');
+	}
+	return string(b);
+}
+
+// recordOrder writes the groups of the call graph.
+fn recordOrder(fns: List<*ir.Func>) {
+	ir.visitFuncsBottomUp(fns, fn(l: List<*ir.Func>, recursive: bool) {
+		var s = "group";
+		for f in l { s += " " + recordText.func_(f.nname); }
+		fmt.printf("%s%s\n", s, if recursive { " recursive" } else { "" });
+	});
+}
+
+// recordOutermost is the function that a literal stands in, however deep. For
+// those in the function that sets up the package it is the literal below that.
+fn recordOutermost(f: *ir.Func) *ir.Func {
+	var f = f;
+	for f.closureParent != nil && !f.closureParent.isPackageInit() { f = f.closureParent; }
+	return f;
+}
+
+// recordOnce writes what is known of each variable, by the outermost functions
+// and the literals in each.
+fn recordOnce(fns: List<*ir.Func>) {
+	fmt.printf("=== once\n");
+	for f in fns {
+		if recordText.declared[f] || recordOutermost(f) != f { continue; }
+		val o = &ir.ReassignOracle();
+		o.init(f);
+		recordOnceOf(o, f);
+	}
+}
+
+fn recordOnceOf(o: *ir.ReassignOracle, f: *ir.Func) {
+	val t = recordText;
+	var inner: List<*ir.Func>;
+	ir.visit(f, fn(n: ir.Node) {
+		if val c, ok = n.(*ir.ClosureExpr); ok { inner = append(inner, c.Func); }
+	});
+	t.fn_ = f;
+	for n in f.dcl {
+		var s = "var " + t.func_(f.nname) + fmt.sprintf(" n%d", t.number(f, n));
+		s += if o.reassigned(n) { " again" } else { " once" };
+		val v = o.staticValue(n);
+		if v != n { s += " is " + recordNode(v); }
+		val l = o.funcAssignments(n);
+		for a in l { s += " may " + recordNode(a.y); }
+		fmt.printf("%s\n", s);
+	}
+	for c in inner {
+		if recordOutermost(c) == recordOutermost(f) { recordOnceOf(o, c); }
+	}
+}
+
+fn recordNode(n: ir.Node) string {
+	val t = recordText;
+	if n.op() == ir.oname {
+		val x = n.(*ir.Name);
+		if x.class == ir.pfunc { return t.func_(x); }
+		return if x.curfn == nil { "global" } else { t.nameOf(x) };
+	}
+	return n.op().string() + t.pos(n.pos());
+}

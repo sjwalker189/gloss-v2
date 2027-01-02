@@ -1,0 +1,696 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main;
+
+// The package as text, for the runner of the pseudocode of chapters 3.23,
+// 3.29 and 3.31 (buildrun.gl): reading it, and writing it again after a step.
+// The page callorder/text explains the form, and running/escape/tree.gl
+// writes it on the compiler's side.
+
+import std.text;
+
+// An EscapetreePackage is a package that has been read.
+struct EscapetreePackage {
+	run: *BuildRun,
+	funcs: List<*BuildrunRec>, // those of the package, in their order
+	byName: Map<string, *BuildrunRec>, // all, by f0, f1 ...
+	types: List<string>, // the lines, from the first type on
+	places: Map<string, (string, string)>, // the file, and the place of an inlined call
+	slots: Map<string, *BuildrunRec> = {}, // the nodes whose operand a step may replace
+	state: BuildrunVal = BuildrunVal.Nothing,
+}
+
+// The words that say only yes.
+const escapetreeFlags = ["closure", "wrapper", "dupok", "init", "nobody", "keepalive", "uintptrescapes", "noescape", "declared", "blank", "taken", "temp", "byval", "unnamed", "variadic", "transient", "gowrap", "spread", "def", "distinct", "pointers", "direct", "outside", "untyped"];
+
+// The words that a number, a text or something else follows.
+const escapetreeTexts = ["shown", "text", "plain", "sel", "path"];
+const escapetreeNumbers = ["count", "slot", "size", "align", "gives"];
+
+fn escapetreeYes() BuildrunVal { return BuildrunVal.Bool(true); }
+
+// escapetreeRead reads the lines of a step.
+fn escapetreeRead(run: *BuildRun, l: List<string>) Result<*EscapetreePackage, string> {
+	run.globals = make(List<BuildrunVal>, len(buildreadGiven));
+	val p = &EscapetreePackage(run: run, funcs: [], byName: {}, types: [], places: {});
+	val r = &EscapetreeReader(p: p, run: run, types: {}, names: {}, defines: []);
+	// What a line names may stand behind it, so the types, the functions
+	// and the names come first.
+	var at: *BuildrunRec = run.rec("function");
+	for s in l {
+		if s.startsWith("type ") {
+			val w = buildtreeText(s);
+			val t = run.rec("type");
+			r.types[w[1]] = t;
+			p.types.push(s);
+		} else if s.startsWith("func ") || s.startsWith("outside ") {
+			val w = buildtreeText(s);
+			at = run.rec("function");
+			run.put(at, "op", BuildrunVal.Text("DCLFUNC"));
+			run.put(at, "number", BuildrunVal.Text(w[1]));
+			p.byName[w[1]] = at;
+			if w[0] == "func" {
+				p.funcs.push(at);
+			}
+		} else if s.startsWith("name ") {
+			val w = buildtreeText(s);
+			val n = run.rec("name");
+			run.put(n, "number", BuildrunVal.Text(w[1]));
+			r.names[run.str(run.get(at, "number")) + ":" + w[1]] = n;
+		} else if s.startsWith("place ") {
+			val w = buildtreeText(s);
+			p.places[w[1]] = (buildtreePlain(w[2]), if len(w) > 4 { buildtreePlain(w[4]) } else { "" });
+		}
+	}
+	for s in p.types {
+		r.typeLine(buildtreeText(s));
+	}
+	for s in l {
+		if s.startsWith("func ") || s.startsWith("outside ") {
+			val w = buildtreeText(s);
+			run.put(escapetreeKnown(p.byName, w[1]), "typ", r.typ(w[3]));
+		}
+	}
+	var i = 0;
+	for i < len(l) && run.wrong == "" {
+		if l[i].startsWith("func ") {
+			var j = i;
+			for l[j] != "end" {
+				j++;
+			}
+			r.function(l[i:j]);
+			i = j;
+		} else if l[i].startsWith("outside ") {
+			r.outside(buildtreeText(l[i]));
+		}
+		i++;
+	}
+	for t in [("int", "t0"), ("bool", "t1")] {
+		run.setGlobal(t.0, r.typ(t.1));
+	}
+	for d in r.defines {
+		val x = r.names.get(d.0).okOr(`no name ${d.0}`)?;
+		run.put(x, "defn", BuildrunVal.Rec(d.1));
+	}
+	return if run.wrong != "" { Err(run.wrong) } else { Ok(p) };
+}
+
+struct EscapetreeReader {
+	p: *EscapetreePackage,
+	run: *BuildRun,
+	types: Map<string, *BuildrunRec>,
+	names: Map<string, *BuildrunRec>, // by f1:n2
+	defines: List<(string, *BuildrunRec)>,
+	f: string = "",
+	uses: Map<string, *BuildrunRec> = {}, // the functions and globals that nodes name
+	line: int = 0,
+}
+
+impl EscapetreeReader {
+	fn typ(self, w: string) BuildrunVal {
+		return if val Some(t) = self.types.get(w) { BuildrunVal.Rec(t) } else { BuildrunVal.Nothing };
+	}
+
+	fn typeLine(&self, w: List<string>) {
+		val t = escapetreeKnown(self.types, w[1]);
+		self.run.put(t, "number", BuildrunVal.Text(w[1]));
+		self.run.put(t, "kind", BuildrunVal.Text(w[2]));
+		self.run.put(t, "text", BuildrunVal.Text(buildtreePlain(w[len(w) - 1])));
+		var i = 3;
+		for i < len(w) - 1 {
+			val x = w[i];
+			i++;
+			if escapetreeFlags.contains(x) {
+				self.run.put(t, x, escapetreeYes());
+				continue;
+			}
+			val next = w[i];
+			i++;
+			match x {
+				"size" | "align" => self.run.put(t, x, BuildrunVal.Num(i64.parse(next).unwrap(0))),
+				"elem" | "recv" => self.run.put(t, x, self.typ(next)),
+				"params" | "results" => self.run.put(t, x, buildrunItems(buildtreeInside(next).map(y => self.typ(y)).collect())),
+				_ => _ = self.run.fail(`the word ${x} of a type is not known`),
+			}
+		}
+	}
+
+	// name is n3 of this function, or f1:n3.
+	fn name(&self, w: string) BuildrunVal {
+		val key = if w.contains(":") { w } else { self.f + ":" + w };
+		return if val Some(n) = self.names.get(key) { BuildrunVal.Rec(n) } else { self.run.fail(`no name ${key}`) };
+	}
+
+	fn func_(&self, w: string) BuildrunVal {
+		if w == "-" {
+			return BuildrunVal.Nothing;
+		}
+		return if val Some(f) = self.p.byName.get(w) { BuildrunVal.Rec(f) } else { self.run.fail(`no function ${w}`) };
+	}
+
+	fn note(&self, p: *BuildrunRec, quoted: string) {
+		val s = buildtreePlain(quoted);
+		if s.startsWith("esc:") {
+			var l: List<BuildrunVal> = [];
+			for i in len(s) - 4 {
+				l.push(BuildrunVal.Num(i64(s[i + 4])));
+			}
+			self.run.put(p, "note", buildrunItems(l));
+		}
+	}
+
+	fn outside(&self, w: List<string>) {
+		val run = self.run;
+		val f = escapetreeKnown(self.p.byName, w[1]);
+		run.put(f, "name", BuildrunVal.Text(buildtreePlain(w[2])));
+		run.put(f, "typ", self.typ(w[3]));
+		run.put(f, "outside", escapetreeYes());
+		var ps: List<BuildrunVal> = [];
+		for i, x in w {
+			if i > 3 && escapetreeFlags.contains(x) {
+				run.put(f, x, escapetreeYes());
+			}
+			if x == "notes" {
+				for q in buildtreeInside(w[i + 1]) {
+					val p = run.rec("formal");
+					self.note(p, q);
+					ps.push(BuildrunVal.Rec(p));
+				}
+			}
+		}
+		run.put(f, "params", buildrunItems(ps));
+	}
+
+	fn function(&self, l: List<string>) {
+		val run = self.run;
+		var f: *BuildrunRec = run.rec("");
+		var body: *BuildrunList = &BuildrunList(items: []);
+		var i = 0;
+		for i < len(l) && l[i] != "body" {
+			val w = buildtreeText(l[i]);
+			match w[0] {
+				"func" => {
+					self.f = w[1];
+					f = escapetreeKnown(self.p.byName, w[1]);
+					run.put(f, "name", BuildrunVal.Text(buildtreePlain(w[2])));
+					run.put(f, "typ", self.typ(w[3]));
+					run.put(f, "pos", BuildrunVal.Text(w[4]));
+					for k, x in w {
+						if k > 4 && x == "in" {
+							run.put(f, "parent", self.func_(w[k + 1]));
+						} else if k > 4 && escapetreeFlags.contains(x) {
+							run.put(f, x, escapetreeYes());
+						}
+					}
+					for x in ["params", "results", "captured"] {
+						run.put(f, x, buildrunItems([]));
+					}
+				}
+				"name" => {
+					val n = escapetreeKnown(self.names, self.f + ":" + w[1]);
+					run.put(n, "op", BuildrunVal.Text("NAME"));
+					run.put(n, "name", BuildrunVal.Text(buildtreePlain(w[2])));
+					run.put(n, "typ", self.typ(w[3]));
+					run.put(n, "class", BuildrunVal.Text(w[4]));
+					run.put(n, "pos", BuildrunVal.Text(w[5]));
+					run.put(n, "f", BuildrunVal.Rec(f));
+					if w[4] == "captive" {
+						if val List(c) = run.get(f, "captured") {
+							c.items.push(BuildrunVal.Rec(n));
+						}
+						// (A hidden parameter is a copy of nothing in the tree.)
+						if w[7] == "-" {
+							val home = run.rec("name");
+							run.put(home, "op", BuildrunVal.Text("NAME"));
+							run.put(home, "class", BuildrunVal.Text("param"));
+							run.put(home, "typ", self.typ(w[8]));
+							run.put(home, "name", BuildrunVal.Text(buildtreePlain(w[2])));
+							run.put(home, "hidden", escapetreeYes());
+							run.put(n, "of", BuildrunVal.Rec(home));
+						} else {
+							val key = w[7] + ":" + w[8];
+							if self.names.get(key).isNone() {
+								// (A variable of a function that is not of the package.)
+								val home = run.rec("name");
+								run.put(home, "op", BuildrunVal.Text("NAME"));
+								run.put(home, "class", BuildrunVal.Text("auto"));
+								run.put(home, "number", BuildrunVal.Text(w[8]));
+								run.put(home, "typ", self.typ(w[3]));
+								run.put(home, "f", self.func_(w[7]));
+								self.names[key] = home;
+							}
+							run.put(n, "of", BuildrunVal.Rec(escapetreeKnown(self.names, key)));
+						}
+					}
+					for k, x in w {
+						if k < 6 {
+							continue;
+						}
+						if x == "as" {
+							run.put(n, "shown", BuildrunVal.Text(buildtreePlain(w[k + 1])));
+						} else if x == "lost" {
+							run.put(n, "defn", BuildrunVal.Text("lost"));
+						} else if ["heap", "stack", "never"].contains(x) {
+							run.put(n, "esc", BuildrunVal.Text(x));
+						} else if escapetreeFlags.contains(x) {
+							run.put(n, x, escapetreeYes());
+						}
+					}
+				}
+				"dcl" => run.put(f, "dcl", buildrunItems(w[1:].map(x => self.name(x)).collect())),
+				"param" | "result" => {
+					val p = run.rec("formal");
+					if w[1] != "-" {
+						run.put(p, "n", self.name(w[1]));
+					}
+					run.put(p, "typ", self.typ(w[2]));
+					run.put(p, "pos", BuildrunVal.Text(w[3]));
+					for k, x in w {
+						if x == "note" {
+							self.note(p, w[k + 1]);
+						} else if k > 3 && escapetreeFlags.contains(x) {
+							run.put(p, x, escapetreeYes());
+						}
+					}
+					if val List(c) = run.get(f, w[0] + "s") {
+						c.items.push(BuildrunVal.Rec(p));
+					}
+				}
+				_ => _ = run.fail(`the line ${l[i]} is not known`),
+			}
+			i++;
+		}
+		run.put(f, "body", BuildrunVal.List(body));
+		// over has the node of each depth, and lists the list there.
+		var over: List<*BuildrunRec> = [f];
+		var lists: List<*BuildrunList> = [body];
+		for s in l[min(i + 1, len(l)):] {
+			val w = buildtreeText(s);
+			val deep = (len(s) - len(s.trimStart())) / 2;
+			over = over[:deep];
+			lists = lists[:deep];
+			if len(w) == 1 && w[0].endsWith(":") {
+				val t = &BuildrunList(items: []);
+				run.put(over[deep - 1], w[0][:len(w[0]) - 1], BuildrunVal.List(t));
+				over.push(over[deep - 1]);
+				lists.push(t);
+				continue;
+			}
+			val n = self.node(w);
+			if w[0] == "-" {
+				lists[deep - 1].items.push(BuildrunVal.Rec(n));
+			} else {
+				run.put(over[deep - 1], w[0], BuildrunVal.Rec(n));
+			}
+			over.push(n);
+			lists.push(body);
+			if run.wrong != "" {
+				return;
+			}
+		}
+	}
+
+	fn node(&self, w: List<string>) *BuildrunRec {
+		val run = self.run;
+		if w[1] == "NAME" {
+			if w[2][0] == 'n' {
+				return if val Rec(n) = self.name(w[2]) { n } else { run.rec("name") };
+			}
+			if w[2][0] == 'f' {
+				if w[2].contains(":") {
+					return if val Rec(n) = self.name(w[2]) { n } else { run.rec("name") };
+				}
+				if val Some(n) = self.uses.get(w[2]) {
+					return n;
+				}
+			}
+			// (A global variable is one, wherever it stands.)
+			val key = text.join(w[2:], " ");
+			if w[2] == "global" {
+				if val Some(n) = self.uses.get(key) {
+					return n;
+				}
+			}
+			val n = run.rec("name");
+			run.put(n, "op", BuildrunVal.Text("NAME"));
+			if w[2] == "global" {
+				self.uses[key] = n;
+			}
+			if w[2][0] == 'f' {
+				self.uses[w[2]] = n;
+				run.put(n, "class", BuildrunVal.Text("func"));
+				run.put(n, "func", self.func_(w[2]));
+				run.put(n, "typ", run.get(escapetreeRec(self.func_(w[2])), "typ"));
+			} else {
+				run.put(n, "class", BuildrunVal.Text(if w[2] == "blank" { "blank" } else { "global" }));
+				if w[2] == "blank" {
+					run.put(n, "blank", escapetreeYes());
+				} else {
+					run.put(n, "name", BuildrunVal.Text(buildtreePlain(w[3])));
+				}
+				run.put(n, "typ", self.typ(w[len(w) - 1]));
+			}
+			return n;
+		}
+		val n = run.rec("node");
+		run.put(n, "op", BuildrunVal.Text(w[1]));
+		var i = 2;
+		for i < len(w) {
+			val x = w[i];
+			val next = if i + 1 < len(w) { w[i + 1] } else { "" };
+			i++;
+			if x[0] == '(' {
+				run.put(n, "pos", BuildrunVal.Text(x));
+			} else if x[0] == 't' && self.types.get(x).isSome() {
+				run.put(n, "typ", self.typ(x));
+			} else if x[0] == 'f' && self.p.byName.get(x).isSome() {
+				run.put(n, "func", self.func_(x));
+			} else if escapetreeFlags.contains(x) {
+				run.put(n, x, escapetreeYes());
+			} else if ["heap", "stack", "never"].contains(x) {
+				run.put(n, "esc", BuildrunVal.Text(x));
+			} else if ["string", "bool", "float", "complex"].contains(x) {
+				run.put(n, "sort", BuildrunVal.Text(x));
+			} else {
+				i++;
+				match x {
+					"int" => {
+						// (What is too large for 64 bits counts as the most.)
+						run.put(n, "sort", BuildrunVal.Text(x));
+						run.put(n, "digits", BuildrunVal.Text(next));
+						run.put(n, "number", BuildrunVal.Num(match i64.parse(next) {
+							Ok(v) => v,
+							Err(_) => if next[0] == '-' { i64.Min } else { i64.Max },
+						}));
+					}
+					"by" => run.put(n, x, BuildrunVal.Text(next)),
+					"label" => run.put(n, x, BuildrunVal.Text(buildtreePlain(next))),
+					"method" => run.put(n, x, self.func_(next)),
+					"alive" => run.put(n, x, buildrunItems(buildtreeInside(next).map(y => self.name(y)).collect())),
+					"defines" => for y in buildtreeInside(next) {
+						self.defines.push((if y.contains(":") { y } else { self.f + ":" + y }, n));
+					},
+					_ => {
+						if escapetreeTexts.contains(x) {
+							run.put(n, x, BuildrunVal.Text(buildtreePlain(next)));
+						} else if escapetreeNumbers.contains(x) {
+							if x == "slot" {
+								self.p.slots[next] = n;
+							}
+							run.put(n, x, BuildrunVal.Num(i64.parse(next).unwrap(0)));
+						} else {
+							_ = run.fail(`the word ${x} of a node is not known`);
+						}
+					}
+				}
+			}
+		}
+		return n;
+	}
+}
+
+// The fields of a node that hold nodes, in the order of the text.
+const escapetreeFields = ["var", "comm", "tag", "cond", "post", "fun", "chan", "ptr", "x", "y", "key", "index", "value", "low", "high", "max", "len", "cap", "source", "rtype", "itab", "call"];
+
+// The fields that hold lists.
+const escapetreeLists = ["lhs", "rhs", "args", "list", "cases", "body", "else", "results"];
+
+// escapetreeRec is the record that a field holds.
+fn escapetreeRec(v: BuildrunVal) *BuildrunRec {
+	return if val Rec(r) = v { r } else { &BuildrunRec(id: 0, kind: "nothing", names: [], vals: []) };
+}
+
+fn escapetreeKnown(m: Map<string, *BuildrunRec>, k: string) *BuildrunRec { return m.get(k).unwrap(escapetreeRec(BuildrunVal.Nothing)); }
+
+struct EscapetreeWriter {
+	p: *EscapetreePackage,
+	run: *BuildRun,
+	f: *BuildrunRec,
+	out: List<string>,
+	defines: Map<int, List<string>>, // the names that a statement defines
+}
+
+// escapetreeWrite gives the lines of a function, as the recorder would after
+// the step.
+fn escapetreeWrite(p: *EscapetreePackage, f: *BuildrunRec) List<string> {
+	val run = p.run;
+	val w = &EscapetreeWriter(p: p, run: run, f: f, out: [], defines: {});
+	val number = run.str(run.get(f, "number"));
+	var names = run.items(run.get(f, "dcl")).filter(_ => true).collect();
+	names.push(...run.items(run.get(f, "captured")));
+	var s = "func " + number + " " + text.quote(run.str(run.get(f, "name"))) + w.typ(f) + " " + run.str(run.get(f, "pos"));
+	s += w.flags(f, ["closure"]);
+	if val Rec(o) = run.get(f, "parent") {
+		s += " in " + run.str(run.get(o, "number"));
+	}
+	w.out.push(s + w.flags(f, ["keepalive", "uintptrescapes", "noescape", "wrapper", "dupok", "init", "nobody", "declared"]));
+	var most = -1;
+	for n in names {
+		if val Rec(r) = n {
+			if val Text(t) = run.get(r, "number") {
+				most = max(most, int.parse(t[1:]).unwrap(0));
+			}
+		}
+	}
+	for n in names {
+		if val Rec(r) = n {
+			if val Nothing = run.get(r, "number") {
+				most++;
+				run.put(r, "number", BuildrunVal.Text(`n${most}`));
+			}
+			if val Rec(d) = run.get(r, "defn") {
+				w.defines[d.id] = w.defines.get(d.id).unwrap([]).concat([w.nameOf(r)]);
+			}
+		}
+	}
+	for n in names.sortedBy((a, b) => escapetreeNumber(run, a) - escapetreeNumber(run, b)) {
+		if val Rec(r) = n {
+			w.name(r);
+		}
+	}
+	w.out.push("dcl" + text.join(run.items(run.get(f, "dcl")).map(n => if val Rec(r) = n { " " + w.nameOf(r) } else { "" }), ""));
+	for what in ["param", "result"] {
+		for x in run.items(run.get(f, what + "s")) {
+			if val Rec(q) = x {
+				var s = what + " " + (if val Rec(n) = run.get(q, "n") { w.nameOf(n) } else { "-" }) + w.typ(q) + " " + run.str(run.get(q, "pos")) + w.flags(q, ["unnamed", "blank", "variadic"]);
+				if val List(l) = run.get(q, "note") {
+					s += " note " + escapetreeNote(run, l.items);
+				}
+				w.out.push(s);
+			}
+		}
+	}
+	w.out.push("body");
+	w.nodes(run.get(f, "body"), 1);
+	w.out.push("end");
+	return w.out;
+}
+
+fn escapetreeNumber(run: *BuildRun, n: BuildrunVal) int {
+	return if val Rec(r) = n { int.parse(run.str(run.get(r, "number"))[1:]).unwrap(0) } else { 0 };
+}
+
+// escapetreeNote is a note as it stands in the text: bytes that are no signs
+// are written \x01.
+fn escapetreeNote(run: *BuildRun, l: List<BuildrunVal>) string {
+	var s = "\"esc:";
+	for x in l {
+		val n = int(run.num(x));
+		val c = "0123456789abcdef";
+		s += match n {
+			7 => "\\a",
+			8 => "\\b",
+			9 => "\\t",
+			10 => "\\n",
+			11 => "\\v",
+			12 => "\\f",
+			13 => "\\r",
+			34 => "\\\"",
+			92 => "\\\\",
+			_ if n > 255 => "\\x{ff+}", // (a mistake of the steps)
+			_ => if n >= 32 && n < 127 { string(rune(n)) } else { "\\x" + c[n / 16:n / 16 + 1] + c[n % 16:n % 16 + 1] },
+		};
+	}
+	return s + "\"";
+}
+
+impl EscapetreeWriter {
+	fn typ(self, n: *BuildrunRec) string {
+		return if val Rec(t) = self.run.get(n, "typ") { " " + self.run.str(self.run.get(t, "number")) } else { "" };
+	}
+
+	fn flags(self, n: *BuildrunRec, l: List<string>) string {
+		return text.join(l.filter(w => buildrunYes(self.run.get(n, w))).map(w => " " + w), "");
+	}
+
+	fn esc(self, n: *BuildrunRec) string {
+		return if val Text(s) = self.run.get(n, "esc") { " " + s } else { "" };
+	}
+
+	fn nameOf(self, n: *BuildrunRec) string {
+		val s = self.run.str(self.run.get(n, "number"));
+		if val Rec(f) = self.run.get(n, "f") {
+			if f.id != self.f.id {
+				return self.run.str(self.run.get(f, "number")) + ":" + s;
+			}
+		}
+		return s;
+	}
+
+	fn name(&self, n: *BuildrunRec) {
+		val run = self.run;
+		var s = "name " + run.str(run.get(n, "number")) + " " + text.quote(run.str(run.get(n, "name"))) + self.typ(n) + " " + run.str(run.get(n, "class")) + " " + run.str(run.get(n, "pos"));
+		if val Rec(o) = run.get(n, "of") {
+			s += " of ";
+			s += if val Rec(f) = run.get(o, "f") { run.str(run.get(f, "number")) + " " + run.str(run.get(o, "number")) } else { "-" + self.typ(o) };
+		}
+		if val Text(t) = run.get(n, "shown") {
+			s += " as " + text.quote(t);
+		}
+		s += self.flags(n, ["blank", "taken", "temp"]);
+		if val Text(t) = run.get(n, "defn") {
+			s += " " + t;
+		}
+		self.out.push(s + self.flags(n, ["byval"]) + self.esc(n));
+	}
+
+	fn nodes(&self, l: BuildrunVal, deep: int) {
+		for x in self.run.items(l) {
+			if val Rec(n) = x {
+				self.node("-", n, deep);
+			}
+		}
+	}
+
+	fn node(&self, slot: string, n: *BuildrunRec, deep: int) {
+		val run = self.run;
+		val space = "  ".repeat(deep);
+		val op = run.str(run.get(n, "op"));
+		if op == "NAME" {
+			val t = match run.str(run.get(n, "class")) {
+				"func" => if val Rec(f) = run.get(n, "func") { run.str(run.get(f, "number")) } else { "?" },
+				"blank" => "blank" + self.typ(n),
+				"global" => "global " + text.quote(run.str(run.get(n, "name"))) + self.typ(n),
+				_ => self.nameOf(n),
+			};
+			self.out.push(space + slot + " NAME " + t);
+			return;
+		}
+		var s = space + slot + " " + op + self.typ(n) + " " + run.str(run.get(n, "pos"));
+		s += self.words(n, op) + self.esc(n) + self.flags(n, ["transient"]);
+		if val Some(l) = self.defines.get(n.id) {
+			s += " defines [" + text.join(l, " ") + "]";
+		}
+		self.out.push(s);
+		self.list("init", n, deep + 1);
+		for f in escapetreeFields {
+			if val Rec(x) = run.get(n, f) {
+				self.node(f, x, deep + 1);
+			}
+		}
+		for f in escapetreeLists {
+			self.list(f, n, deep + 1);
+		}
+	}
+
+	fn list(&self, f: string, n: *BuildrunRec, deep: int) {
+		val l = self.run.get(n, f);
+		if val List(x) = l {
+			if len(x.items) > 0 {
+				self.out.push("  ".repeat(deep) + f + ":");
+				self.nodes(l, deep + 1);
+			}
+		}
+	}
+
+	fn words(self, n: *BuildrunRec, op: string) string {
+		val run = self.run;
+		var s = "";
+		if val Text(t) = run.get(n, "sort") {
+			s += " " + t + (if t == "int" { " " + (if val Text(d) = run.get(n, "digits") { d } else { `${run.num(run.get(n, "number"))}` }) } else { "" });
+		}
+		if val Rec(f) = run.get(n, "func") {
+			s += " " + run.str(run.get(f, "number"));
+		}
+		if ["METHEXPR", "METHVALUE", "DOTMETH"].contains(op) {
+			s += " method " + (if val Rec(f) = run.get(n, "method") { run.str(run.get(f, "number")) } else { "-" });
+		}
+		for w in ["gives", "sel", "count"] {
+			val x = run.get(n, w);
+			match x {
+				Num(k) => s += ` ${w} ${k}`,
+				Text(t) => s += " " + w + " " + text.quote(t),
+				_ => {},
+			}
+		}
+		if val Text(t) = run.get(n, "by") {
+			s += " by " + t;
+		}
+		s += self.flags(n, ["spread", "gowrap"]);
+		if val List(l) = run.get(n, "alive") {
+			s += " alive [" + text.join(l.items.map(x => if val Rec(r) = x { self.nameOf(r) } else { "?" }), " ") + "]";
+		}
+		if val Text(t) = run.get(n, "label") {
+			s += " label " + text.quote(t);
+		}
+		s += self.flags(n, ["blank", "def", "distinct"]);
+		if op == "LITERAL" {
+			s += " plain " + text.quote(run.str(run.get(n, "plain"))) + " shown " + text.quote(escapetreeLiteral(run, n));
+			return s;
+		}
+		if val Text(t) = run.get(n, "shown") {
+			s += " shown " + text.quote(t);
+		}
+		if val Num(k) = run.get(n, "slot") {
+			s += ` slot ${k} text ` + text.quote(escapetreeOperand(self.p, n, false));
+		}
+		return s;
+	}
+}
+
+// escapetreeLiteral is the text of a literal, by the rules of
+// nodes/source-form. The compiler wrote it for those that it had.
+fn escapetreeLiteral(run: *BuildRun, n: *BuildrunRec) string {
+	if val Text(t) = run.get(n, "shown") {
+		return t;
+	}
+	val plain = run.str(run.get(n, "plain"));
+	val typ = run.str(run.get(escapetreeRec(run.get(n, "typ")), "text"));
+	val usual = Map<string, string>({"int": "int", "bool": "bool", "string": "string", "float": "float64", "complex": "complex128"});
+	return if typ == usual[run.str(run.get(n, "sort"))] { plain } else { `${typ}(${plain})` };
+}
+
+// escapetreeOperand is the text of the operand that a step may have replaced.
+fn escapetreeOperand(p: *EscapetreePackage, n: *BuildrunRec, inside: bool) string {
+	val run = p.run;
+	var x = run.get(n, "x");
+	if val Text("MAKESLICE") = run.get(n, "op") {
+		x = run.get(n, "cap");
+		if val Nothing = x {
+			x = run.get(n, "len");
+		}
+	}
+	val was = run.str(run.get(n, "text"));
+	if val Rec(r) = x {
+		if val Text("LITERAL") = run.get(r, "op") {
+			return escapetreeLiteral(run, r);
+		}
+	}
+	return if inside { escapetreeFill(p, was) } else { was };
+}
+
+// escapetreeFill puts the operands in the place of their numbers.
+fn escapetreeFill(p: *EscapetreePackage, s: string) string {
+	var out = "";
+	for i, piece in s.split("\x01").collect() {
+		out += if i % 2 == 0 { piece } else if val Some(n) = p.slots.get(piece) { escapetreeOperand(p, n, true) } else { "?" };
+	}
+	return out;
+}
+
+// escapetreeShown is the text of an expression in a message.
+fn escapetreeShown(p: *EscapetreePackage, n: *BuildrunRec) string {
+	return if val Text(s) = p.run.get(n, "shown") { escapetreeFill(p, s) } else if val Text("NAME") = p.run.get(n, "op") { p.run.str(p.run.get(n, "name")) } else { escapetreeLiteral(p.run, n) };
+}
