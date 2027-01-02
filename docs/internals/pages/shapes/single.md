@@ -91,6 +91,7 @@ ownInstance(f):
 2. [`readBodies`](../reading/unit.md#the-private-root) calls `ownInstance` for each instance when it has read the body. If an imported package has it, the function is marked with `others`.
 3. A marked function goes through the first steps with the rest, for its calls can be inlined, and [[escape analysis => 3.31]] has to know what becomes of its arguments. Then it is dropped: no code is made for it, nor for the closures in it.
 4. The list `now.instances` is sorted by bytes and written into [[the export data => 3.42]] of our package. It has the marked ones too. So whoever imports us, and not the package that has the code, knows of them as well.
+5. **The list is a promise**, so it is written last, when all code is made, and has only the instances whose code is in our object file or was promised to us. A later step may drop an instance: the back end puts [[functions made for the type => 3.28]] in the place of `clone` and `matches`, and `Gloss_clone<List<int>>` is then called by nobody and not compiled. One that is read only while [[a call is inlined => 3.25]] is not compiled here either: the package that the inlined body is from has it, or has dropped it. An importer that is promised such an instance leaves it out as well, and the linker finds it nowhere.
 
 This is right because an importer's program always contains the packages that are imported, at any distance. The list has the doors and the shared bodies, but no dictionary. A dictionary is written by every package that mentions it.
 

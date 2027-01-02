@@ -50,9 +50,9 @@ assignable(v, t):
     if tu is Interface and not param(t):
         return implements(v, t)
     -- 6
-    if tu is Union:
+    if tu is Union and not param(t):
         if isMember(v, tu): return ok
-        if vu is Union
+        if vu is Union and not param(v)
                 and (tu.hasNil
                     or not vu.hasNil)
                 and all(isMember(m, tu)
@@ -83,7 +83,7 @@ The numbers are for these remarks:
 3. If one of the two types has no name, only the underlying types are compared. With `type Row = ...` nothing changes, for that is an alias. With `type Scores List<int>`, which is a type of its own, a `List<int>` fits and so does the way back. The name keeps two *declared* types apart. A basic type counts as one that has a name, so `f64` does not fit `Meters`.
 4. In `fn f<S ~List<int>>(s: S)` the value `s` is of a type that the function does not know. But every type that `S` may be is a `List<int>` underneath, so `s` fits a `List<int>`. The other direction is the same rule. It needs a constraint that lists types: `members` gives them, and [the page on constraints](typesets.md#the-types-a-constraint-lists) has it.
 5. An interface takes every type that has its methods. This is the rule of `any`, which asks for no method. The answer is [that of `implements`](implements.md), with its reason, and no later rule is tried. A type parameter is not meant here, though its constraint may be an interface: `T HasArea` is one unknown type that has the method, and not a place for all of them.
-6. A union takes its members, and any union whose members it all has, in whatever order. `nil` has to be allowed on both sides or in `t`.
+6. A union takes its members, and any union whose members it all has, in whatever order. `nil` has to be allowed on both sides or in `t`. A `T` with the constraint `int | string` is no union, though one is underneath: its value is an `int` or a `string`, without a tag that says which. So it does not fit an `int | string`, nor the other way round.
 7. `?*T` takes a `*T`. A pointer is never `nil` in Gloss, so an `Option` of a pointer is stored as the pointer itself, and `None` as zero. No other `Option` takes the bare value: for a `?Point` the program has to write `Some(p)`.
 8. A channel for both directions may be used for one of them.
 

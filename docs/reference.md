@@ -2793,9 +2793,11 @@ fn main() {
 of a call in the order they are written in, given by name or not. Each
 has its value before the next is evaluated: in `n + f()` an `n` that `f`
 changes is the one from before, as it is in `f(n, { n = 5; n })` and in
-`n += f()`. The place that is assigned to, indexed or sliced is no
-operand, but its indexes are: `xs[i] = f()` works out `i`, calls `f`, and
-then stores into the `xs` there is by then.
+`n += f()`. A receiver is an operand too: if `m` takes its receiver as
+`self`, then `x.m`, called or not, copies the value there, also when `x`
+is a pointer to it or of a type parameter. The place that is assigned to,
+indexed or sliced is no operand, but its indexes are: `xs[i] = f()` works
+out `i`, calls `f`, and then stores into the `xs` there is by then.
 
 ```gloss
 import std.fmt;
@@ -3496,8 +3498,8 @@ sort is running
 `defer call;` and `defer { ... }` run the call or block when the
 function around them returns, by a `return`, by reaching its end or
 by a panic. Deferred work runs in the reverse of the order it was
-deferred in. The arguments of a deferred call are evaluated at the
-`defer`, not when it runs.
+deferred in. The receiver and the arguments of a deferred call are
+evaluated at the `defer`, not when it runs.
 
 ```gloss
 import std.fmt;
@@ -3952,6 +3954,10 @@ impl<T Constraint> Name<T> { ... }
 A parameter whose constraint is one declared type, `I Iterator<int>`,
 stands for that type alone, and its values have that type's fields and
 methods.
+
+A `T` limited to `int | string` stands for `int` or for `string`, and not
+for the union: a value of type `T` is no `int | string`, and one of the
+union, or an `int`, is no `T`.
 
 The type arguments of a function, a type and an alias must satisfy the
 constraints, wherever they are written or worked out. A type parameter

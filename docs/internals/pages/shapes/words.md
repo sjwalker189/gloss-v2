@@ -9,11 +9,12 @@ A shared body has questions that only its caller can answer. The answers are add
 
 ## The layout
 
-Four groups follow each other without a gap, one word for each item of the four lists of [the compiler's dictionary](names.md#the-dictionary-of-the-compiler), in their order.
+Five groups follow each other without a gap. They have a word for each item of the four lists of [the compiler's dictionary](names.md#the-dictionary-of-the-compiler), in their order, and the first list has two groups.
 
 | Group | The word for an item |
 | --- | --- |
 | `methodExprs` | the address of the code of the method, compiled for a receiver of the type `T` itself |
+| `methodExprs` again | the address of the descriptor of `E`, if `T` is the pointer `*E` and the method takes an `E`; else 0. [The next page](calls.md#a-receiver-that-is-loaded-now) needs it |
 | `subdicts` | the address of the dictionary of that instance |
 | `rtypes` | the address of the descriptor |
 | `itabs` | the address of the [table of the interface](../ref/descriptors.md) for the type, or 0 |
@@ -22,12 +23,19 @@ These are the dictionaries of [the program of this chapter](sharing.md):
 
 {{table shapes-words-of}}
 
-There is no length in it and no mark between the groups. The body knows the four counts, since it was compiled from the same element. So the caller and the body must have been compiled from one version of the generic function. `gloss build` sees to that, as it does for everything that is inlined: when a package has changed, it compiles the packages that import it again.
+There is no length in it and no mark between the groups. The body knows the counts, since it was compiled from the same element. So the caller and the body must have been compiled from one version of the generic function. `gloss build` sees to that, as it does for everything that is inlined: when a package has changed, it compiles the packages that import it again.
 
 ```pseudo | Where the groups begin, in words. k counts from 0 in its group.
+receiverAt(d, k):
+    return count(d.methodExprs) + k
+
+subdictionaryAt(d, k):
+    return receiverAt(d,
+        count(d.methodExprs)) + k
+
 descriptorAt(d):
-    return count(d.methodExprs) +
-        count(d.subdicts)
+    return subdictionaryAt(d,
+        count(d.subdicts))
 
 tableAt(d, k):
     return descriptorAt(d) +
@@ -56,6 +64,14 @@ dictionaryName(d):
         append linkName(methodSymbol(
             d.targs[m.parameter],
             m.method)) to words
+    for m in d.methodExprs:
+        t <- d.targs[m.parameter]
+        if takesElem(t, m.method) and
+                not outside(t.elem):
+            append "type:" +
+                linkText(t.elem) to words
+        else:
+            append none to words
     for i in d.subdicts:
         o <- dictionaryOf(d.unit, i.index,
             typesAt(d.unit, i.args, d))
@@ -70,6 +86,13 @@ dictionaryName(d):
     append Table(sym: s, words: words)
         to now.tables
     return n
+
+takesElem(t, m):
+    if t is not Pointer:
+        return false
+    f <- methodExpr(now.noFile, t, m)
+    return f.selection.typ.recv.typ
+        is not Pointer
 
 dictionaryOf(u, index, explicit):
     s, kind <- nameOf(u, index)

@@ -18,6 +18,7 @@ These words come from elsewhere. The table serves [the page before](sharing.md) 
 | `typeRef`, `typeOf`, `nameOf`, `selector`, `position`, `objectAt` | [the procedures of 3.19](../reading/unit.md) |
 | `symbol`, `symbolIn`, `basic`, `under`, `hasShape`, `identical`, `linkText` | [the same as there](../reading/unit.md) |
 | `methodSymbol(t, s)` | [the symbol of a method](../wrappers/methods.md#the-symbol-of-a-method): the type of the receiver, a dot, the name |
+| `nodesBelow(n)` | [`n` and all nodes below it](../reading/calls.md) |
 | `outside(t)` | whether `t` has the flag [`typeNotInHeap`](../backtypes/types.md#named-types): it is the type `nih` of `internal/runtime/sys`, or an array, a struct or a name with one in it |
 | `unfinished(t)` | whether `t` is a name whose type is [still being read](../backtypes/types.md#named-types), of the kind `TFORW` |
 | `shortened(s)` | `s`, or if it has more than 500 bytes, [its hash](../backtypes/identity.md#the-hash) in 64 hexadecimal digits. The first byte of the SHA-256 is xored with ff there: a plain hash gives another name |
